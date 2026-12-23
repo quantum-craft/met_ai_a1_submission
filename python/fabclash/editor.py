@@ -1,0 +1,336 @@
+"""Versioned, single-writer edits on a private copy of a Scene.
+
+A ``Scene`` answers "what collides now".  An ``Editor`` adds the rules an editing tool
+needs on top of it:
+
+* **Nothing is changed unless it was checked.**  A move is swept along its whole path,
+  then its end pose is validated on a spare copy, and only then do the copies swap.  A
+  refused or failed command leaves no trace.
+* **Every command names the revision it was based on.**  An accepted commit and a rule
+  change advance the revision; a command that names an older one is answered ``STALE``
+  and does nothing.
+* **Rigid assemblies move together.**  Objects that share a nonzero group form one
+  assembly.  Its first live id is its root; targets are given for roots only and the
+  other members follow rigidly.
+* **Margins are protected.**  The private copy is made with ``protect_margins=True``:
+  an object's own clearance also holds against partners it is allowed to touch, unless
+  that exact pair was exempted by name.
+
+Results are dicts with ``status`` and ``revision``:
+
+    CLEAR     preview: path and start pose are fine (``sweep`` holds the details)
+    ACCEPTED  commit: done; ``clashes`` is the plant-wide count afterwards
+    BLOCKED   refused; ``sweep`` (path or start pose), ``reason="endpoint"`` with
+              ``pairs``, or ``reason="support"``
+    REVIEW    the engine could not certify the path, or a status is unknown
+    STALE     the command was based on an older revision
+    UPDATED   a rule was replaced and the whole scene rechecked
+
+All poses are absolute 4x4 world transforms in metres.
+"""
+from __future__ import annotations
+
+from fractions import Fraction
+from operator import index
+from threading import RLock
+from typing import Iterable, Mapping
+
+import numpy as np
+
+from ._fabclash import Options, Policy, Scene, screw_pose
+
+# Status codes as the native scene reports them (see fabclash.STATUS_NAMES).
+_CLEARANCE = 1
+_UNKNOWN = 5
+
+# Findings of Mesh.diagnose() that disqualify an asset as a solid.
+_SOLID_DEFECTS = ("degenerate", "nonmanifold_edges", "misoriented_edges", "self_crossings", "self_contacts")
+
+
+def _pairs(rows: Mapping) -> dict:
+    """``Scene.clashes()`` as {(a, b): status}."""
+    return {(int(a), int(b)): int(status) for a, b, status in zip(rows["a"], rows["b"], rows["status"])}
+
+
+def _is_solid(report: Mapping) -> bool:
+    """True if a ``Mesh.diagnose()`` report describes a closed, outward, clean solid.
+
+    The "contained" verdict (one object entirely inside another) relies on this.
+    """
+    return bool(
+        report["closed"]
+        and not report["inward"]
+        and report["self_checked"]
+        and report["volume"] > 0
+        and not any(report[key] for key in _SOLID_DEFECTS)
+    )
+
+
+def _flat_limit(scene: Scene, body: int, xf: np.ndarray, lower: bool) -> Fraction:
+    """Exact world height of the bottom (``lower``) or top face of an upright solid.
+
+    For a horizontal support plane only; no hidden tolerance and no tilted poses.
+    The result is a Fraction so that "resting on" can be compared without rounding.
+    """
+    if not np.array_equal(xf[2, :3], [0.0, 0.0, 1.0]):
+        raise ValueError("support requires a horizontal pose")
+    mesh = scene.mesh(scene.mesh_of(body))
+    if not mesh.closed:
+        raise ValueError("support requires a closed solid")
+    z = (mesh.lo if lower else mesh.hi)[2]
+    return Fraction(float(z)) + Fraction(float(xf[2, 3]))
+
+
+class Editor:
+    """Create a private revision 0 from a populated Scene.
+
+    Each nonzero group is a rigid assembly. Its first live ID is its root.
+    Geometry (including optional workspace volumes) must be in the correct
+    initial poses. Explicit groups and Ignore policies are trusted exclusions.
+    Every submission uses absolute world target poses, keyed by root ID.
+
+    ``supports`` lists pairs (upper, lower) of solids where the upper one rests on the
+    lower one.  Such a pair is exempt from the distance check and is instead verified
+    exactly, on every command, by comparing the two horizontal faces.
+
+    ``strict_assets`` refuses any asset that is not a clean closed solid.  Turn it off
+    only for data known to be built from overlapping closed parts.
+
+    Thread-safe: every public method takes one lock, so commands are serialised.
+    """
+
+    def __init__(self, scene: Scene, options: Options | None = None, *,
+                 supports: Iterable[tuple[int, int]] = (), strict_assets: bool = True):
+        self._lock = RLock()
+        self._revision = 0
+        self._opts = Options() if options is None else options.copy()
+        # Edits need the full, fresh answer: no cached verdicts, no stopping at the first hit.
+        self._opts.use_cache = False
+        self._opts.any_hit = False
+        self._scene = scene.fork(protect_margins=True)
+        s = self._scene
+        self._groups: dict[int, list[int]] = {}  # root id -> members, root first
+        self._root: dict[int, int] = {}  # any live id -> its root
+        roots: dict[int, int] = {}  # group number -> root id
+        verified = set()
+        for i in range(s.num_instances):
+            if not s.alive(i):
+                continue
+            m = s.mesh_of(i)
+            if strict_assets and m not in verified:
+                if not _is_solid(s.mesh(m).diagnose()):
+                    raise ValueError(f"solid asset {m} failed diagnostics")
+                verified.add(m)
+            group = s.group_of(i)
+            root = roots.setdefault(group, i) if group else i
+            self._root[i] = root
+            self._groups.setdefault(root, []).append(i)
+
+        self._supports = tuple((index(a), index(b)) for a, b in supports)
+        for a, b in self._supports:
+            if a not in self._root or b not in self._root or self._root[a] == self._root[b]:
+                raise ValueError("support needs two different live assemblies")
+            rule = s.rule_for(a, b)
+            if rule is None or rule[0] != 0:
+                raise ValueError("support cannot waive a margin or an existing exclusion")
+            if _flat_limit(s, a, s.transform(a), True) < _flat_limit(s, b, s.transform(b), False):
+                raise ValueError("initial support plane is penetrated")
+            # Private exemption only. _support_ok rechecks each motion before use.
+            s.set_pair_policy(a, b, Policy.IGNORE)
+        s.check_all(self._opts)
+        # Two native scenes share immutable meshes. The spare is either up
+        # to date or exactly one successful command behind the active one;
+        # _pending is that one command, replayed on the spare before its next use.
+        self._spare: Scene | None = s.fork()
+        self._pending: tuple[np.ndarray, np.ndarray] | None = None
+
+    # ------------------------------------------------------------------ reading
+    @property
+    def revision(self) -> int:
+        """Number of accepted commits and rule changes so far."""
+        with self._lock:
+            return self._revision
+
+    def transform(self, body: int) -> np.ndarray:
+        """Committed world pose of one object."""
+        with self._lock:
+            return self._scene.transform(index(body))
+
+    def clashes(self) -> dict:
+        """Current violations of the committed scene, as ``Scene.clashes()`` returns them."""
+        with self._lock:
+            return self._scene.clashes()
+
+    def owner(self, body: int) -> int:
+        """Root id of the assembly an object belongs to (its own id if it stands alone)."""
+        return self._root[index(body)]
+
+    def _result(self, status: str, **details) -> dict:
+        return dict(status=status, revision=self._revision, **details)
+
+    # ------------------------------------------------------------------ rules
+    def set_rule(self, expected: int, a: int, b: int, clearance: float,
+                 policy: Policy = Policy.CHECK, same_zone_only: bool = False) -> dict:
+        """Replace a class rule, refresh all clashes and invalidate stale edits.
+
+        The rule is applied to a copy, the copy is rechecked in full, and only then does
+        it replace the live scene.  The revision advances, so anything previewed under
+        the old rule can no longer be committed.
+        """
+        with self._lock:
+            if expected != self._revision:
+                return self._result("STALE")
+            trial = self._scene.fork()
+            trial.set_rule(a, b, clearance, policy, same_zone_only)
+            for up, down in self._supports:
+                # Look at the class rule underneath the private exemption.
+                trial.set_pair_policy(up, down, Policy.CHECK)
+                if trial.rule_for(up, down)[0] != 0:
+                    raise ValueError("rule conflicts with named support")
+                trial.set_pair_policy(up, down, Policy.IGNORE)
+            trial.check_all(self._opts)
+            spare = trial.fork()
+            self._scene, self._spare, self._pending = trial, spare, None
+            self._revision += 1
+            return self._result("UPDATED", clashes=trial.num_clashes)
+
+    # ------------------------------------------------------------------ moves
+    def preview(self, expected: int, targets: Mapping[int, np.ndarray]) -> dict:
+        """Check the planned path. Does not mutate placements or reserve a revision."""
+        return self._run(expected, targets, False, False)
+
+    def commit(self, expected: int, targets: Mapping[int, np.ndarray], *, repair: bool = False) -> dict:
+        """Sweep and validate the endpoint on a private copy, then swap atomically.
+
+        ``repair`` also admits a move that starts inside a clearance violation, provided
+        the motion strictly separates the two objects (translations only).
+        """
+        return self._run(expected, targets, True, repair)
+
+    def _expand(self, targets: Mapping[int, np.ndarray]) -> dict[int, np.ndarray]:
+        """Targets for roots -> targets for every member of the assemblies."""
+        s = self._scene
+        goals: dict[int, np.ndarray] = {}
+        for key, value in targets.items():
+            i = index(key)
+            if i not in self._groups:
+                raise ValueError("supply live assembly roots only")
+            old = s.transform(i)
+            goal = screw_pose(old, np.array(value, dtype=float, copy=True), 1.0)
+            goals[i] = goal
+            if len(self._groups[i]) == 1:
+                continue
+            relative = np.eye(4)
+            mid = screw_pose(old, goal, 0.5)
+            for j in self._groups[i][1:]:
+                child = s.transform(j)
+                # Pose of the member in the root's frame; it must stay the same.
+                relative[:3, :3] = old[:3, :3].T @ child[:3, :3]
+                relative[:3, 3] = old[:3, :3].T @ (child[:3, 3] - old[:3, 3])
+                target = goal @ relative
+                # Independent shortest-angle interpolation can pick opposite
+                # branches at a half turn. Never accept a split assembly.
+                if not np.allclose(screw_pose(child, target, 0.5), mid @ relative, atol=1e-9, rtol=0):
+                    raise ValueError("ambiguous assembly turn; specify an intermediate pose")
+                goals[j] = target
+        if not goals:
+            raise ValueError("empty transaction")
+        return goals
+
+    def _support_ok(self, goals: Mapping[int, np.ndarray]) -> bool:
+        """True if no named support pair is penetrated at the end of the move."""
+        s = self._scene
+        for a, b in self._supports:
+            if a not in goals and b not in goals:
+                continue
+            up = goals[a] if a in goals else s.transform(a)
+            down = goals[b] if b in goals else s.transform(b)
+            # Upright yaw and translation interpolate Z linearly, so extrema
+            # of this signed height difference are attained at the endpoints.
+            if _flat_limit(s, a, up, True) < _flat_limit(s, b, down, False):
+                return False
+        return True
+
+    def _separates(self, a: int, b: int, goals: Mapping[int, np.ndarray]) -> bool:
+        """True if the move takes a and b strictly apart, judged on their world boxes.
+
+        Every pair of points must get farther apart on every moving axis.  Exact
+        rational arithmetic on the translations; rotations are refused.
+        """
+        s = self._scene
+
+        def delta(i: int) -> list[Fraction]:
+            start = s.transform(i)
+            end = goals.get(i, start)
+            if not np.array_equal(end[:3, :3], start[:3, :3]):
+                raise ValueError("repair supports translations only")
+            return [Fraction(float(x)) - Fraction(float(y)) for x, y in zip(end[:3, 3], start[:3, 3])]
+
+        lo, hi = s.world_box(a)
+        low, high = s.world_box(b)
+        diff = [x - y for x, y in zip(delta(a), delta(b))]  # motion of a relative to b
+        return any(diff) and all(
+            not d or (d > 0 and lo[k] >= high[k]) or (d < 0 and hi[k] <= low[k])
+            for k, d in enumerate(diff)
+        )
+
+    def _run(self, expected: int, targets: Mapping[int, np.ndarray], commit: bool, repair: bool) -> dict:
+        with self._lock:
+            # 1. The command must be based on the current revision.
+            if expected != self._revision:
+                return self._result("STALE")
+            goals = self._expand(targets)
+            # 2. Named supports are checked exactly, outside the distance engine.
+            if not self._support_ok(goals):
+                return self._result("BLOCKED", reason="support")
+            # 3. The whole path, as one screw motion from the committed poses.
+            s = self._scene
+            ids = np.array(list(goals), dtype=np.uint32)
+            poses = np.stack(list(goals.values()))
+            r = s.sweep(ids, poses, self._opts)
+            if not r["certified"] or _UNKNOWN in r["hits"]["status"]:
+                return self._result("REVIEW", sweep=r)
+            if len(r["hits"]["t"]):
+                return self._result("BLOCKED", sweep=r)
+            # 4. Pairs already in violation where the move starts.  Refused, unless
+            #    this is a repair that provably pulls an exact clearance violation apart.
+            initial = r["initial"]
+            for k, (a, b) in enumerate(zip(initial["a"], initial["b"])):
+                a, b = int(a), int(b)
+                repairable = (
+                    repair
+                    and initial["status"][k] == _CLEARANCE
+                    and initial["exact"][k]
+                    and initial["distance"][k] > s.tolerance(a) + s.tolerance(b)
+                    and self._separates(a, b, goals)
+                )
+                if not repairable:
+                    return self._result("BLOCKED", sweep=r)
+            if not commit:
+                return self._result("CLEAR", sweep=r)
+            # 5. Apply the move to the spare copy and validate the end pose there.
+            # Detach before mutation. A failed replay, exception or bad
+            # endpoint cannot contaminate either the live scene or a retry.
+            trial, pending = self._spare, self._pending
+            self._spare, self._pending = None, None
+            if trial is None:
+                trial = s.fork()
+            elif pending is not None:
+                trial.move(*pending, self._opts, rigid_group=False)
+            stats = trial.move(ids, poses, self._opts, rigid_group=False)
+            # General move re-evaluates every affected pair, including
+            # mover/mover. It reports the new hits local to THIS command.
+            if stats["clashes"]:
+                remaining = _pairs(trial.clashes())
+                failed = [(a, b) for a, b in remaining if a in goals or b in goals]
+                unknown = any(remaining[pair] == _UNKNOWN for pair in failed)
+                return self._result("REVIEW" if unknown else "BLOCKED", reason="endpoint", pairs=failed)
+            # 6. Swap.  The old live scene becomes the spare, one command behind.
+            self._scene, self._spare, self._pending = trial, s, (ids, poses)
+            self._revision += 1
+            return self._result("ACCEPTED", resolved=len(initial["a"]), clashes=trial.num_clashes)
+
+    def snapshot(self) -> Scene:
+        """Independent copy of the committed poses and rules for read-only diagnostics."""
+        with self._lock:
+            return self._scene.fork()
