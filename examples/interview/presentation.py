@@ -115,6 +115,8 @@ def detail_text(r, index=0):
 
 def camera_for(r, *, close=False, region=0):
     """Focus either the evidence bounds or the actual measured segment."""
+    if not r.get("complete"):
+        return None
     if r.get("regions"):
         item = r["regions"][region] if close else r
         lo, hi = np.asarray(item["region_box_m"])

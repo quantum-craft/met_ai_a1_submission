@@ -4,6 +4,16 @@
 
 **可執行範圍**　可重跑拖曳路徑、批次換位、指定物件間隙、支柱群半徑、全廠政策與正體積稽核。用 `details` 查看全部 12 筆政策違規的位置與量值，或用 `structure` 直接查看樓梯與機台的三個交區。另有 Isaac Sim 視窗，可點選交區、比較方案、拖曳與量測。執行範圍見[需求對照](docs/需求對照.md)。
 
+## 免編譯核對三個情境
+
+有 Python 3.12 即可從根目錄執行下列命令。它使用標準庫讀取隨附的量測檔，重算四組換位的 P50 與 P95、核對 25 mm 前後各 1 µm 的判定，並用組合數驗算八組固定場景。萬件中有 100 件聚在一起，應有 4,950 對交疊。任一檢查失敗會傳回非零結束碼。
+
+```powershell
+python -I -S examples\check_evidence.py
+```
+
+[離線核對程式](examples/check_evidence.py)只檢查已記錄的結果。要對三角網格重新做碰撞檢測，請接著建置原生模組。
+
 ## Windows 上快速執行
 
 在專案根目錄開啟 PowerShell。準備 x64、支援 AVX2 的 CPU、uv、Python 3.12、Visual Studio 2022 的 C++ x64 工具、Windows SDK、CMake 3.24 以上及 Ninja。讓 `uv`、`cmake`、`ninja` 可由命令列找到。[建置腳本](build.bat)會尋找 MSVC 並讀取 `.venv`。首次安裝套件需要網路或本機套件快取。
@@ -30,7 +40,7 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
-& $py examples\interview\console.py drag layout precision columns structure audit
+& $py examples\interview\console.py drag layout precision columns plant details structure audit
 if ($LASTEXITCODE -ne 0) { throw 'scenes failed' }
 & $py -m pytest tests -q -ra
 if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
@@ -40,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw 'references failed' }
 
 1. **拖曳與換位**　`drag` 的 1,000 mm 目標沒有違規，路徑仍受阻。`layout` 分別試算機台及推車，再同時移動兩件。雙物件方案由 12 筆降至 9 筆，原版維持 12 筆。方案只比較終點。
 2. **精密間隙**　`precision` 量測設備對支柱，依序短缺 1 µm、達標及多出 1 µm。`columns` 查詢 3 m 內全部支柱，共 334 對，其中 134 對跨樓。見[手冊第 2 節](docs/展示操作手冊.md)。
-3. **固定場景**　`plant` 原設計 25,483 件，23,794 對候選、0 筆政策違規。注錯後 12 筆。`structure` 只查設備對建築。`audit` 另查此範圍內可能有正體積的配對，兩者都找到機台與樓梯，合計 880.659 L。
+3. **固定場景**　先用 `plant` 查所有適用配對。原設計 25,483 件，23,794 對候選、0 筆政策違規。注錯後用 `details` 查看全部 12 筆明細。4 筆涉及建築，其中 3 筆為管線。`structure` 限六類設備對建築，剩下樓梯與機台 1 對，三個交區合計 880.659 L。`audit` 另做該範圍的正體積稽核。全類別稽核用 `audit_all`，仍有 1,947 對未決，詳見[實作報告第 4 節](實作報告.md)。
 
 ### 匯出與獨立核對
 
@@ -56,6 +66,6 @@ if ($LASTEXITCODE -ne 0) { throw 'verification failed' }
 
 ## 文件
 
-[效能驗收與重跑方式](docs/效能驗收.md)包含三種情境、1～1,000 件換位、密集干涉、CPU 與 CUDA 輔助比較及原始樣本。
+[效能驗收與重跑方式](docs/效能驗收.md)包含三種情境、1～1,000 件換位、密集干涉、CPU 與 CUDA 輔助比較及原始樣本。 [對照實驗](docs/對照實驗.md)可重跑 334 對設備與支柱的 FCL 對照、曲面壓力案例、1,702 至 75,031 件的全廠掃描、建築分件比較，以及機台已穿入時的提交限制。
 
 [程式導讀](docs/程式導讀.md)說明查詢流向和測試位置。[決策紀錄](docs/決策紀錄.md)說明選擇及何時改選。[開發日誌](docs/開發日誌.md)記錄Codex開發程式匯入、LLM 協作範圍與本次驗證。

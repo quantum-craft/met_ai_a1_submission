@@ -28,6 +28,10 @@ def test_inspect_source_and_world_mesh_no_duplicate_storage(demo):
     report = inspector.scan()
     structure = inspector.scan("equipment_structure")
     assert report["complete"] and report["reported_count"] == 12
+    assert sum(r["quantity"] == "reserved_space" for r in report["rows"]) == 3
+    structural = [r for r in report["rows"] if fab.STRUCT in (r["class_a"], r["class_b"])]
+    assert len(structural) == 4
+    assert sum(fab.PIPE in (r["class_a"], r["class_b"]) for r in structural) == 3
     assert structure["complete"] and structure["candidates"] == 2538
     assert structure["reported_count"] == 1
     stair = structure["rows"][0]
@@ -89,7 +93,8 @@ def test_detail_gap_and_unresolved_do_not_invent_zero_volume():
     _, sn, r = inspection.column(24999)
     text = present.detail_text(r)
     assert "24.999 mm" in text and "Short 0.001 mm" in text and "Margin -1.000 um" in text
-    raw = dict(r, complete=False, reason="not verified", overlap_m3=None, pa_m=None, pb_m=None)
+    raw = dict(r, complete=False, reason="not verified", overlap_m3=None)
+    assert raw["pa_m"] is not None and raw["pb_m"] is not None
     _, unresolved = inspection.selected(sn, raw)
     text = present.detail_text(unresolved)
     assert "not verified" in text and "Gap" not in text and "XYZ" not in text

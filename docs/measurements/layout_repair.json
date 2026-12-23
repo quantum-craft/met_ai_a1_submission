@@ -1,0 +1,145 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "hardware_threads": 32,
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+    "os": "Windows 11",
+    "python": "3.12.13",
+    "date": "2026-12-23"
+  },
+  "trial": {
+    "scene_id": "injected",
+    "epoch": 2,
+    "revision": 0,
+    "pose_kind": "target",
+    "target_id": "target-1",
+    "t": null,
+    "frame": "world",
+    "unit": "m",
+    "path_checked": false,
+    "support_ok": true,
+    "moved_ids": [
+      13692
+    ],
+    "before_count": 12,
+    "previous_count": 12,
+    "delta_from_target_id": null,
+    "after_count": 11,
+    "affected": [],
+    "delta": {
+      "added": [],
+      "persistent": [
+        {
+          "a": 220,
+          "b": 11682,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 420,
+          "b": 11698,
+          "before": "clearance",
+          "after": "clearance"
+        },
+        {
+          "a": 3272,
+          "b": 11735,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 12579,
+          "b": 13677,
+          "before": "clearance",
+          "after": "clearance"
+        },
+        {
+          "a": 13616,
+          "b": 13620,
+          "before": "clearance",
+          "after": "clearance"
+        },
+        {
+          "a": 13625,
+          "b": 13703,
+          "before": "contact",
+          "after": "contact"
+        },
+        {
+          "a": 13626,
+          "b": 13833,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 13627,
+          "b": 13833,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 13638,
+          "b": 25483,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 15227,
+          "b": 25484,
+          "before": "hard",
+          "after": "hard"
+        },
+        {
+          "a": 15231,
+          "b": 25485,
+          "before": "contained",
+          "after": "contained"
+        }
+      ],
+      "resolved": [
+        {
+          "a": 11496,
+          "b": 13692,
+          "before": "hard",
+          "after": null
+        }
+      ],
+      "changed": [],
+      "pending": []
+    }
+  },
+  "attempts": [
+    {
+      "body": 13692,
+      "repair": false,
+      "status": "BLOCKED",
+      "before": 0,
+      "after": 0,
+      "global_rows": 12
+    },
+    {
+      "body": 13692,
+      "repair": true,
+      "status": "BLOCKED",
+      "before": 0,
+      "after": 0,
+      "global_rows": 12
+    },
+    {
+      "body": 13616,
+      "repair": false,
+      "status": "BLOCKED",
+      "before": 0,
+      "after": 0,
+      "global_rows": 12
+    },
+    {
+      "body": 13616,
+      "repair": true,
+      "status": "ACCEPTED",
+      "before": 0,
+      "after": 1,
+      "global_rows": 11
+    }
+  ]
+}

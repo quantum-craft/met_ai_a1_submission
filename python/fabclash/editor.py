@@ -276,7 +276,10 @@ class Editor:
 
     def _support_ok(self, goals: Mapping[int, np.ndarray]) -> bool:
         """True if no named support pair is penetrated at the end of the move."""
-        s = self._scene
+        return not self._supports or not any(self._support_failures(self._scene, goals))
+
+    def _support_failures(self, s: Scene, goals: Mapping[int, np.ndarray]):
+        """Check the immutable support list against a live or detached pose."""
         for a, b in self._supports:
             if a not in goals and b not in goals:
                 continue
@@ -285,8 +288,7 @@ class Editor:
             # Upright yaw and translation interpolate Z linearly, so extrema
             # of this signed height difference are attained at the endpoints.
             if _flat_limit(s, a, up, True) < _flat_limit(s, b, down, False):
-                return False
-        return True
+                yield (min(a, b), max(a, b))
 
     def _separates(self, a: int, b: int, goals: Mapping[int, np.ndarray]) -> bool:
         """True if the move takes a and b strictly apart, judged on their world boxes.
@@ -325,7 +327,9 @@ class Editor:
             ids = np.array(list(goals), dtype=np.uint32)
             poses = np.stack(list(goals.values()))
             r = s.sweep(ids, poses, self._opts)
-            if not r["certified"] or _UNKNOWN in r["hits"]["status"]:
+            # A certified advancement bound does not settle the initial pose.
+            if (not r["certified"] or _UNKNOWN in r["hits"]["status"]
+                    or _UNKNOWN in r["initial"]["status"]):
                 return self._result("REVIEW", sweep=r)
             if len(r["hits"]["t"]):
                 return self._result("BLOCKED", sweep=r)

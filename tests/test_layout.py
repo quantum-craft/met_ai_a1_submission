@@ -120,6 +120,58 @@ def test_named_support_cannot_be_bypassed_by_static_move():
     assert editor.revision == 0
 
 
+def _limited_editor(x, visits=1):
+    s = fc.Scene()
+    m = s.add_mesh(fc.Mesh(*box(subdiv=4)))
+    s.set_rule(0, 0, .5)
+    for pos in (0, x):
+        s.add_instance(m, xform((pos, 0, 0)))
+    return fc.Editor(s, fc.Options(max_visits=visits))
+
+
+def test_unknown_endpoint_has_no_fake_origin_and_is_strict_json():
+    ed = _limited_editor(3.)
+    trial = LayoutTrial(fc.measurement_snapshot(ed), editor=ed)
+    frame = trial.update({1: xform((1.25, 0, 0))})
+    target, rows = trial.settle(frame["target_id"])
+    report = fc.scan_plant(target)
+    assert frame["delta"]["pending"] and not report["complete"]
+    for row in (frame["affected"][0], rows[0], report["rows"][0]):
+        assert row["status"] == "unknown" and row["point_kind"] == "unavailable"
+        assert row["point_a"] is row["point_b"] is row["distance"] is None
+    json.dumps([frame, rows, report], allow_nan=False)
+
+
+def test_partial_face_evidence_is_provisional_and_true_contact_stays_zero():
+    ed = _limited_editor(3., visits=15)
+    trial = LayoutTrial(fc.measurement_snapshot(ed))
+    row, = trial.update({1: xform((.93, .2, .1))})["affected"]
+    assert row["status"] == "unknown" and not row["exact"]
+    assert row["point_kind"] == "provisional" and row["distance"] > 0
+    assert row["ta"] is not None and row["tb"] is not None
+    contact, = trial.update({1: xform((1., 0, 0))})["affected"]
+    assert contact["status"] == "contact" and contact["distance"] == 0
+    assert contact["point_a"] is not None and contact["point_a"] == contact["point_b"]
+
+
+@pytest.mark.parametrize("start, destination, branch", [(1.2, 4., "initial"), (3., -3., "hits")])
+def test_unknown_path_is_not_a_measured_hit_or_approval(start, destination, branch):
+    ed = _limited_editor(start)
+    goals = {1: xform((destination, 0, 0))}
+    path = proposals._path(fc.measurement_snapshot(ed), ed, goals, "target")
+    assert path["status"] == ed.commit(0, goals)["status"] == "REVIEW"
+    assert ed.revision == 0 and ed.transform(1)[0, 3] == start
+    row, = path[branch]
+    assert row["status"] == "unknown" and row["point_kind"] == "unavailable"
+    if branch == "initial":
+        assert path["t_safe"] is None and not path["certified"]
+        assert row["point_a"] is row["point_b"] is row["distance"] is None
+    else:
+        assert row["pa_m"] is row["pb_m"] is row["distance_m"] is None
+        assert 0 <= row["t_clear"] <= row["t"] < 1
+    json.dumps(path, allow_nan=False)
+
+
 def test_drag_report_keeps_path_target_and_sample_separate():
     data = proposals.drag_report()
     json.dumps(data, allow_nan=False)

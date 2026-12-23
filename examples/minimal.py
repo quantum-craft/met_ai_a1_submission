@@ -32,7 +32,10 @@ def show(what):
     rows = fc.clash_table(scene, names=NAMES)
     print(f"{what}: {len(rows)} violation(s)")
     for r in rows:
-        print(f"    {r['status']:9s} {r['name_a']} / {r['name_b']}: {r['distance'] * 1e3:.1f} mm apart, {r['required'] * 1e3:.0f} mm required")
+        gap = "overlap" if r["status"] in ("hard", "contained") else "review"
+        if r["status"] in ("contact", "clearance") and r["distance"] is not None:
+            gap = f"{'' if r['exact'] else '<= '}{r['distance'] * 1e3:.1f} mm apart"
+        print(f"    {r['status']:9s} {r['name_a']} / {r['name_b']}: {gap}, {r['required'] * 1e3:.0f} mm required")
 
 
 scene.check_all()  # the plant-wide check

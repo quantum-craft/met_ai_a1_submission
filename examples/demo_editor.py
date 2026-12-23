@@ -20,10 +20,20 @@ def label(m, i):
     return f"{m.tag[i]}#{i}" + (f" (storey {f})" if f >= 0 else "")
 
 
+def gap_label(rows):
+    if rows[0]["status"] in ("hard", "contained"):
+        return "overlap"
+    if rows[0]["status"] == "unknown" or any(r["distance"] is None for r in rows):
+        return "review"
+    prefix = "" if all(r["exact"] for r in rows) else "<= "
+    return f"{prefix}{min(r['distance'] for r in rows) * 1e3:.1f} mm apart"
+
+
 def table(scene, m, limit=12):
     rows = fc.clash_table(scene, names=[label(m, i) for i in range(len(m))])
     for r in rows[:limit]:
-        print(f"    {r['status']:9s} {r['name_a']}  /  {r['name_b']}: {r['distance'] * 1e3:8.1f} mm apart, {r['required'] * 1e3:6.0f} mm required")
+        gap = gap_label([r])
+        print(f"    {r['status']:9s} {r['name_a']}  /  {r['name_b']}: {gap}, {r['required'] * 1e3:6.0f} mm required")
     if len(rows) > limit:
         print(f"    ... and {len(rows) - limit} more")
     return rows
@@ -35,9 +45,9 @@ def report(x, sign, rows, m):
     for r in rows:
         groups.setdefault((r["status"], m.tag[r["a"]], m.tag[r["b"]]), []).append(r)
     for (status, ta, tb), g in sorted(groups.items()):
-        d = min(r["distance"] for r in g)
+        gap = gap_label(g)
         what = {"+": status, "-": "cleared", "~": f"now {status}"}[sign]
-        detail = "" if sign == "-" else f"  ({d * 1e3:.1f} mm apart, {g[0]['required'] * 1e3:.0f} mm required)"
+        detail = "" if sign == "-" else f"  ({gap}, {g[0]['required'] * 1e3:.0f} mm required)"
         print(f"    x = {x:5.3f} m  {sign} {what:13s} {len(g):2d} x  {ta} / {tb}{detail}")
 
 

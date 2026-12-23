@@ -30,6 +30,15 @@ def show(label, reply):
     print(f"  {label:<28} {ctl.describe(reply)}")
 
 
+def _gap(row):
+    if row["status"] == "unknown" or row["distance"] is None:
+        return "review"
+    if row["status"] in ("hard", "contained"):
+        return "overlap"
+    prefix = "" if row["exact"] else "<= "
+    return f"{prefix}{row['distance'] * 1000:.3f} mm"
+
+
 def plant(demo):
     title("1. Whole plant")
     demo.open("clean")
@@ -48,7 +57,7 @@ def plant(demo):
     why = {(e["a"], e["b"]): e["why"] for e in sc.expected}
     for r in c.rows:
         print(f"    {r['status']:<10} #{r['a']:<6}{r['name_a']:<13} #{r['b']:<6}{r['name_b']:<24}"
-              f" {r['distance'] * 1000:9.3f} mm / {r['required'] * 1000:6.0f} mm   {why[(r['a'], r['b'])]}")
+              f" {_gap(r):>12} / {r['required'] * 1000:6.0f} mm   {why.get((r['a'], r['b']), 'unexpected pair')}")
 
 
 def move(demo):
@@ -59,7 +68,7 @@ def move(demo):
     show("preview 1000 mm (whole path)", demo.preview(1000))
     for mm in (190, 210, 215):
         rows = demo.end_pose_only(mm)
-        print(f"    what stands at {mm} mm:      {rows[0]['status']}, {rows[0]['distance'] * 1000:.3f} mm ({len(rows)} pairs)")
+        print(f"    what stands at {mm} mm:      {rows[0]['status']}, {_gap(rows[0])} ({len(rows)} pairs)")
     show("commit 1000 mm", demo.commit(1000))
     print(f"  subject still at {demo.committed_offset_mm():.3f} mm, revision {demo.revision}")
     preview = demo.preview(50)
@@ -94,7 +103,7 @@ def instrument(demo):
     print(f"  end pose 300 mm from it, class rules only:        {plain.num_clashes} violations")
     rows = demo.end_pose_only(900)
     print(f"  end pose 300 mm from it, own clearance protected: {len(rows)} violation,"
-          f" {rows[0]['distance'] * 1000:.3f} mm / {rows[0]['required'] * 1000:.0f} mm")
+          f" {_gap(rows[0])} / {rows[0]['required'] * 1000:.0f} mm")
     show("preview 900 mm towards it", demo.preview(900))
     show("commit", demo.commit(900))
 

@@ -1,5 +1,6 @@
 """Support authorisation, component identity, and committed measurement inputs."""
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -161,6 +162,69 @@ def test_implicit_rule_is_not_frozen_into_an_override():
     public.set_rule(0, 1, 0., ALLOW)
     assert public.rule_for(a, b) == (0., ALLOW)
     assert ed.snapshot().rule_for(a, b) is None
+
+
+def test_grid_support_is_consistent_across_editor_measurements_and_layout():
+    ed, ids = fc.load_editor(Path(__file__).resolve().parents[1] / "examples/grid/policy.fab")
+    deck, scanner, pump = (ids[key] for key in ("deck", "scanner", "pump_A"))
+    sn = fc.measurement_snapshot(ed)
+
+    def pairs(rows):
+        return [(r["a"], r["b"]) for r in rows]
+
+    expected = [(scanner, pump)]
+    assert pairs(fc.clash_table(ed)) == expected
+    assert pairs(fc.scan_plant(sn)["rows"]) == pairs(fc.plant_details(sn)["rows"]) == expected
+    for r in (fc.measure_clearance(sn, scanner, deck), fc.measure_interference(sn, deck, scanner)):
+        assert r["support"] and r["policy"] == "ALLOW_CONTACT" and r["verdict"] == "CLEAR"
+    trial = fc.LayoutTrial(sn, editor=ed)
+    change = trial.update({pump: sh.xform((2., 0, .1))})
+    assert (change["before_count"], change["after_count"]) == (1, 0)
+    fixed, rows = trial.settle(change["target_id"])
+    assert rows == fc.plant_details(fixed)["rows"] == []
+    assert ed.revision == 0 and ed.measurement_inputs().scene.rule_for(scanner, deck) == (0., fc.Policy.CHECK)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_invalid_move_revokes_only_affected_support_permissions(explicit):
+    s = fc.Scene()
+    mesh = s.add_mesh(fc.Mesh(*sh.box()))
+    for x in (0, 4):
+        for z in (0, 1):
+            s.add_instance(mesh, sh.xform((x, 0, z)))
+    if explicit:
+        for pair in ((1, 0), (3, 2)):
+            s.set_pair_policy(*pair, ALLOW)
+    ed = fc.Editor(s, supports=[(1, 0), (3, 2)])
+    trial = fc.LayoutTrial(fc.measurement_snapshot(ed), editor=ed, motion=True)
+    change = trial.update({1: sh.xform((0, 0, .99999)), 3: sh.xform((4.1, 0, 1.))})
+    assert not change["support_ok"] and change["before_count"] == 0 and change["after_count"] == 1
+    rejected, raw = trial.settle(change["target_id"])
+    for rows in (raw, fc.scan_plant(rejected)["rows"]):
+        assert [(r["a"], r["b"]) for r in rows] == [(0, 1)]
+    assert not fc.measure_clearance(rejected, 1, 0)["support"]
+    assert fc.measure_clearance(rejected, 3, 2)["verdict"] == "CLEAR"
+    retry = trial.update({1: sh.xform((.1, 0, 1)), 3: sh.xform((4., 0, 1.))})
+    assert retry["support_ok"] and retry["after_count"] == 0
+    valid, raw = trial.settle(retry["target_id"])
+    assert not raw and fc.measure_clearance(valid, 1, 0)["verdict"] == "CLEAR"
+    assert ed.measurement_inputs().scene.pair_policy(1, 0) == (ALLOW if explicit else None)
+
+
+def test_path_sample_rechecks_support_at_sample_height():
+    s = fc.Scene()
+    mesh = s.add_mesh(fc.Mesh(*sh.box()))
+    for z in (0., 1.25):
+        s.add_instance(mesh, sh.xform((0, 0, z)))
+    s.set_pair_policy(1, 0, ALLOW)
+    ed = fc.Editor(s, supports=[(1, 0)])
+    trial = fc.LayoutTrial(fc.measurement_snapshot(ed), editor=ed, motion=True)
+    change = trial.update({1: sh.xform((0, 0, .75))})
+    assert not change["support_ok"]
+    sample, raw = trial.settle(change["target_id"], pose_kind="path_sample", t=.5)
+    assert not raw and fc.measure_clearance(sample, 1, 0)["support"]
+    end, raw = trial.settle(change["target_id"])
+    assert len(raw) == 1 and not fc.measure_clearance(end, 1, 0)["support"]
 
 
 def test_measurement_capture_and_commits_share_one_revision():

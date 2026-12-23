@@ -22,16 +22,24 @@ def _path(snapshot, editor, goals, target_id):
     h, hits = sweep["hits"], []
     for k in range(len(h["a"])):
         a, b = int(h["a"][k]), int(h["b"][k])
+        status = fc.STATUS_NAMES[int(h["status"][k])]
+        # The sweep ABI has no face IDs. Unknown hits can contain placeholder
+        # zeros even when the objects are still separated.
+        known = status != "unknown"
         hits.append(dict(**snapshot.labels(a, b), pose_kind="path_event", target_id=target_id,
-                         point_kind="sweep_witness", method="conservative_advancement",
+                         point_kind="sweep_witness" if known else "unavailable",
+                         method="conservative_advancement",
                          t=float(h["t"][k]), t_clear=float(h["t_clear"][k]),
-                         status=fc.STATUS_NAMES[int(h["status"][k])],
+                         status=status,
                          certified=bool(h["certified"][k]), violating=bool(h["violating"][k]),
-                         pa_m=h["pa"][k].tolist(), pb_m=h["pb"][k].tolist(),
-                         distance_m=float(h["distance"][k]), required_m=float(h["required"][k])))
-    return dict(status=result["status"], certified=bool(sweep["certified"]), hits=hits,
-                t_safe=float(sweep["t_safe"]) if sweep["certified"] else None,
-                initial=fc.clash_table(snapshot._scene, clashes=sweep["initial"]))
+                         pa_m=h["pa"][k].tolist() if known else None,
+                         pb_m=h["pb"][k].tolist() if known else None,
+                         distance_m=float(h["distance"][k]) if known else None,
+                         required_m=float(h["required"][k])))
+    initial = fc.clash_table(snapshot._scene, clashes=sweep["initial"])
+    certified = bool(sweep["certified"]) and not initial
+    return dict(status=result["status"], certified=certified, hits=hits,
+                t_safe=float(sweep["t_safe"]) if certified else None, initial=initial)
 
 
 def _measure(snapshot, raw, scope, kind, target_id=None, t=None):

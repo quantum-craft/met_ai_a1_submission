@@ -7,7 +7,7 @@ from itertools import count
 import numpy as np
 
 from . import clash_table
-from ._fabclash import screw_pose
+from ._fabclash import Policy, screw_pose
 from .editor import _expand_assemblies
 from .measure import _id
 
@@ -61,7 +61,7 @@ class LayoutTrial:
         # Captures from a Scene may never have been scanned, and an Editor
         # capture may have restored public policies for private supports.
         self._work.check_all(self._opts)
-        self._original = _states(self._rows(self._work))
+        self._original = _states(self._rows(self._work, snapshot._supports))
         self._previous = self._original
         self._previous_id = None
         self._selection = None
@@ -75,17 +75,26 @@ class LayoutTrial:
                     root = roots.setdefault(g, i) if g else i
                     self._groups.setdefault(root, []).append(i)
 
-    def _rows(self, scene, support_ok=True):
+    def _rows(self, scene, supports):
         rows = clash_table(scene, names=self.base._names)
-        if self._motion and self.base._supports and support_ok:
-            # The editor checks authorised supports separately and exactly.
-            # Preserve the public policies in the snapshot for measurement.
-            rows = [r for r in rows if (r["a"], r["b"]) not in self.base._supports]
+        if supports:
+            # The height check authorises this contact only. Never drop an
+            # unresolved or positive penetration report on this basis.
+            rows = [r for r in rows if r["status"] != "contact" or (r["a"], r["b"]) not in supports]
         return rows
 
     def _check_version(self):
         if self._editor is not None and not self.base.is_current(self._editor):
             raise RuntimeError("stale layout revision")
+
+    def _revoke_failed(self, scene, goals):
+        """Use only on a disposable pose. Overrides must never outlive the target."""
+        failed = frozenset(self._editor._support_failures(scene, goals))
+        for a, b in failed:
+            # An explicit ALLOW_CONTACT could otherwise hide a shallow downward
+            # move inside the normal depth tolerance. Keep valid neighbours.
+            scene.set_pair_policy(a, b, Policy.CHECK)
+        return self.base._supports - failed
 
     def is_current(self, target_id, editor=None):
         """A second target supersedes the first even without a new revision."""
@@ -115,7 +124,13 @@ class LayoutTrial:
         goals, support_ok = self._expand(targets)
         ids, poses = np.array(list(goals), np.uint32), np.stack(list(goals.values()))
         self._work.move(ids, poses, self._opts, rigid_group=False)
-        rows = self._rows(self._work, support_ok)
+        scene, supports = self._work, self.base._supports
+        if not support_ok:
+            # Isolate the exceptional full check from the next pointer event.
+            scene = self._work.fork()
+            supports = self._revoke_failed(scene, goals)
+            scene.check_all(self._opts)
+        rows = self._rows(scene, supports)
         current = _states(rows)
         self._check_version()
         self._selection = frozenset(goals)
@@ -150,17 +165,17 @@ class LayoutTrial:
             raise ValueError("invalid layout pose or parameter")
         scene = self.base._scene.fork()
         scene.move(self._ids, poses, self._opts, rigid_group=False)
+        supports = self.base._supports
+        if not self._support_ok:
+            # A sampled pose can be legal even when the target is below a slab.
+            supports = self._revoke_failed(scene, dict(zip(map(int, self._ids), poses)))
         scene.check_all(self._opts)
-        rows = self._rows(scene, self._support_ok)
+        rows = self._rows(scene, supports)
         if t is None:
             if _states(rows) != self._previous:
                 raise RuntimeError("incremental and full endpoint scans disagree")
             if any(not np.array_equal(self._work.transform(i), scene.transform(i)) for i in self._selection):
                 raise RuntimeError("incremental and full endpoint poses disagree")
         self._check_version()
-        # A rejected support cannot authorise a measured contact at a new pose.
-        supports = self.base._supports
-        if not self._support_ok:
-            supports = frozenset(pair for pair in supports if self._selection.isdisjoint(pair))
         return replace(self.base, _scene=scene, _opts=self._opts.copy(),
                        _target_id=target_id, _pose_kind=pose_kind, _t=t, _supports=supports), rows

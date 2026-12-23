@@ -252,6 +252,11 @@ def measure_clearance(snapshot, a, b, *, abs_tol_m=1e-9, max_visits=0):
         raise ValueError("invalid visit budget")
     rule = s.rule_for(a, b)
     required, policy = rule if rule is not None else (None, None)
+    support = tuple(sorted((a, b))) in snapshot._supports
+    if support:
+        # Only Editor-validated, zero-margin pairs are eligible. The raw public
+        # rule may still be CHECK when the support came from a grid file.
+        policy = native.Policy.ALLOW_CONTACT
     threshold = None if rule is None else max(opts.eps_touch, required - opts.eps_clear)
     issues = snapshot.asset_issues([a, b])
     sheet = a in snapshot._surfaces or b in snapshot._surfaces
@@ -260,7 +265,7 @@ def measure_clearance(snapshot, a, b, *, abs_tol_m=1e-9, max_visits=0):
     design = None if rule is None else (max(0., required - ta - tb) if policy == native.Policy.CHECK else 0.)
     r = dict(**snapshot.context(), **snapshot.labels(a, b), scope="pair", abs_tol_m=tol,
              policy=policy.name if policy is not None else "NOT_APPLICABLE",
-             support=tuple(sorted((a, b))) in snapshot._supports,
+             support=support,
              surface_only=sheet, assembly=assembly, asset_issues=issues, method="fp64_bvh",
              required_m=required, design_m=design, threshold_m=threshold,
              tolerances=dict(model_a_m=ta, model_b_m=tb, touch_m=opts.eps_touch,

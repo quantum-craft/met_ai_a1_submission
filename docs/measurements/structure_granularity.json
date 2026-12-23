@@ -1,0 +1,237 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "hardware_threads": 32,
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+    "os": "Windows 11",
+    "python": "3.12.13",
+    "date": "2026-12-24"
+  },
+  "numpy": "2.5.5",
+  "structure_instances": 11680,
+  "triangles": 926560,
+  "rows": [
+    {
+      "single": false,
+      "candidates": 2538,
+      "pairs": [
+        [
+          11496,
+          13692,
+          "hard"
+        ]
+      ],
+      "times_ns": [
+        8500400,
+        1054900,
+        1033300,
+        975400,
+        974100,
+        921100,
+        1005200
+      ],
+      "median_ms": 1.0052,
+      "checks": {
+        "plain": {
+          "verdict": "REVIEW",
+          "reason": "invalid_or_ambiguous_solid",
+          "overlap_m3": null,
+          "asset_issues": [
+            {
+              "mesh": 9,
+              "purpose": "solid",
+              "ids": [
+                11496
+              ],
+              "diagnostic": {
+                "triangles": 180,
+                "vertices": 120,
+                "components": 15,
+                "degenerate": 0,
+                "open_edges": 0,
+                "nonmanifold_edges": 0,
+                "misoriented_edges": 0,
+                "closed": true,
+                "inward": false,
+                "volume": 2.0800000000000014,
+                "area": 29.2,
+                "self_checked": true,
+                "self_crossings": 0,
+                "self_contacts": 434,
+                "first_crossing": [
+                  -1,
+                  -1
+                ]
+              }
+            },
+            {
+              "mesh": 26,
+              "purpose": "solid",
+              "ids": [
+                12130
+              ],
+              "diagnostic": {
+                "triangles": 9536,
+                "vertices": 4782,
+                "components": 7,
+                "degenerate": 0,
+                "open_edges": 0,
+                "nonmanifold_edges": 0,
+                "misoriented_edges": 0,
+                "closed": true,
+                "inward": false,
+                "volume": 7.723039173195878,
+                "area": 33.26087435006913,
+                "self_checked": true,
+                "self_crossings": 809,
+                "self_contacts": 198,
+                "first_crossing": [
+                  862,
+                  9437
+                ]
+              }
+            }
+          ],
+          "regions": 0,
+          "assembly_meshes": []
+        },
+        "known": {
+          "verdict": "BLOCKED",
+          "reason": "positive_intersection",
+          "overlap_m3": 0.880658584018255,
+          "asset_issues": [],
+          "regions": 3,
+          "assembly_meshes": [
+            9,
+            26
+          ]
+        }
+      }
+    },
+    {
+      "single": true,
+      "candidates": 2779,
+      "pairs": [
+        [
+          -1,
+          13692,
+          "hard"
+        ]
+      ],
+      "times_ns": [
+        207239700,
+        180614300,
+        191487700,
+        210493000,
+        180109700,
+        187323200,
+        193928000
+      ],
+      "median_ms": 191.4877,
+      "checks": {
+        "plain": {
+          "verdict": "REVIEW",
+          "reason": "invalid_or_ambiguous_solid",
+          "overlap_m3": null,
+          "asset_issues": [
+            {
+              "mesh": 91,
+              "purpose": "solid",
+              "ids": [
+                0
+              ],
+              "diagnostic": {
+                "triangles": 926560,
+                "vertices": 353832,
+                "components": 3861,
+                "degenerate": 0,
+                "open_edges": 0,
+                "nonmanifold_edges": 126518,
+                "misoriented_edges": 0,
+                "closed": true,
+                "inward": false,
+                "volume": 151371.71800004484,
+                "area": 656383.6400001195,
+                "self_checked": true,
+                "self_crossings": 128876,
+                "self_contacts": 1995264,
+                "first_crossing": [
+                  912884,
+                  909173
+                ]
+              }
+            },
+            {
+              "mesh": 26,
+              "purpose": "solid",
+              "ids": [
+                451
+              ],
+              "diagnostic": {
+                "triangles": 9536,
+                "vertices": 4782,
+                "components": 7,
+                "degenerate": 0,
+                "open_edges": 0,
+                "nonmanifold_edges": 0,
+                "misoriented_edges": 0,
+                "closed": true,
+                "inward": false,
+                "volume": 7.723039173195878,
+                "area": 33.26087435006913,
+                "self_checked": true,
+                "self_crossings": 809,
+                "self_contacts": 198,
+                "first_crossing": [
+                  862,
+                  9437
+                ]
+              }
+            }
+          ],
+          "regions": 0,
+          "assembly_meshes": []
+        },
+        "known": {
+          "verdict": "REVIEW",
+          "reason": "assembly_union_required",
+          "overlap_m3": null,
+          "asset_issues": [
+            {
+              "mesh": 91,
+              "purpose": "solid",
+              "ids": [
+                0
+              ],
+              "diagnostic": {
+                "triangles": 926560,
+                "vertices": 353832,
+                "components": 3861,
+                "degenerate": 0,
+                "open_edges": 0,
+                "nonmanifold_edges": 126518,
+                "misoriented_edges": 0,
+                "closed": true,
+                "inward": false,
+                "volume": 151371.71800004484,
+                "area": 656383.6400001195,
+                "self_checked": true,
+                "self_crossings": 128876,
+                "self_contacts": 1995264,
+                "first_crossing": [
+                  912884,
+                  909173
+                ]
+              }
+            }
+          ],
+          "regions": 0,
+          "assembly_meshes": [
+            9,
+            26
+          ]
+        }
+      }
+    }
+  ]
+}

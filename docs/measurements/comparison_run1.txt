@@ -1,0 +1,14 @@
+torus / torus    16384 faces  ours   0.532 ms (2681 visits)  known bound   0.343 ms (2003 visits)  FCL   0.193 ms
+torus / torus   262144 faces  ours   4.572 ms (27313 visits)  known bound   2.399 ms (13474 visits)  FCL   0.418 ms
+parallel pipes    8320 faces  ours   0.503 ms (7803 visits)  known bound   0.437 ms (7803 visits)  FCL   4.698 ms
+parallel pipes  131584 faces  ours   4.135 ms (93154 visits)  known bound   4.151 ms (93151 visits)  FCL  20.852 ms
+S    1,702 objects       1,447,551 pairs   1,265 candidates  build    2.2 ms  1 thread    5.95 ms  all threads   0.84 ms
+M    9,573 objects      45,816,378 pairs   8,273 candidates  build   10.2 ms  1 thread   49.55 ms  all threads   3.88 ms
+   reference without scene tree, brute triangles 21.7 s
+L   25,483 objects     324,678,903 pairs  23,794 candidates  build   26.0 ms  1 thread  172.52 ms  all threads  11.69 ms
+XL  75,031 objects   2,814,787,965 pairs  72,502 candidates  build   80.1 ms  1 thread  598.96 ms  all threads  39.49 ms
+trial 12 -> 11 left on machine 0
+commit repair = False BLOCKED revision 0
+commit repair = True BLOCKED revision 0
+clearance pair, repair = False BLOCKED
+clearance pair, repair = True ACCEPTED

@@ -1,12 +1,11 @@
 """Scoped, fixed-pose policy checks and radius queries for a captured snapshot."""
 from __future__ import annotations
 
-import math
 from operator import index
 
 import numpy as np
 
-from . import clash_table, fab
+from . import Policy, clash_table, fab
 from .measure import _id, _number, measure_clearance
 
 EQUIPMENT = (fab.TOOL, fab.PRECISION, fab.UTILITY, fab.POWER, fab.AMHS, fab.MOVER)
@@ -58,6 +57,10 @@ def _inventory(snapshot, scope, equipment_classes, *, flag_unions=False):
         raise ValueError("unknown scan scope")
     sn = snapshot
     s, opts = sn._scene.fork(), sn._opts.copy()
+    # Work on this scan only. Retain the original public rules in the snapshot
+    # so a rejected pose can lose its authorisation without inheriting a waiver.
+    for a, b in sn._supports:
+        s.set_pair_policy(a, b, Policy.ALLOW_CONTACT)
     opts.any_hit, opts.classify = False, True
     roles = _class_ids(equipment_classes) if scope == "equipment_structure" else None
     counts = {}
@@ -104,9 +107,6 @@ def _inventory(snapshot, scope, equipment_classes, *, flag_unions=False):
                 continue
         if row["status"] == "unknown":
             pending.add((a, b))
-        has_point = row["ta"] is not None and row["tb"] is not None
-        if not has_point or not math.isfinite(row["distance"]):
-            row.update(point_a=None, point_b=None, distance=None)
         row.update(sn.labels(a, b))
         row.update(policy=policy.name, required_m=required, surface_only=sheet,
                    quality="provisional" if (a, b) in pending else "policy_check",
