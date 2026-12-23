@@ -1,0 +1,61 @@
+# fabclash · 大範圍數位孿生場域之碰撞檢測
+
+三角網格工廠的三種查詢分別針對拖曳與換位、精密間隙、全廠干涉。[實作報告](實作報告.md)先用一筆機台與樓梯的真實程式輸出說明能判斷什麼，再列三種方法的理由、前提與限制。
+
+**可執行範圍**　可重跑拖曳路徑、批次換位、指定物件間隙、支柱群半徑、全廠政策與正體積稽核。用 `details` 查看全部 12 筆政策違規的位置與量值，或用 `structure` 直接查看樓梯與機台的三個交區。另有 Isaac Sim 視窗，可點選交區、比較方案、拖曳與量測。執行範圍見[需求對照](docs/需求對照.md)。
+
+## Windows 上快速執行
+
+在專案根目錄開啟 PowerShell。準備 x64、支援 AVX2 的 CPU、uv、Python 3.12、Visual Studio 2022 的 C++ x64 工具、Windows SDK、CMake 3.24 以上及 Ninja。讓 `uv`、`cmake`、`ninja` 可由命令列找到。[建置腳本](build.bat)會尋找 MSVC 並讀取 `.venv`。首次安裝套件需要網路或本機套件快取。
+
+```powershell
+uv venv --python 3.12 .venv
+if ($LASTEXITCODE -ne 0) { throw 'venv failed' }
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw 'dependencies failed' }
+.\build.bat
+if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+.\.venv\Scripts\python.exe examples\minimal.py
+if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
+```
+
+最短範例的兩台設備由相距 2 m 移到相距 500 mm。要求 600 mm，預期出現 1 筆 `clearance`。正好 600 mm 時為 0 筆。原始碼見 [minimal.py](examples/minimal.py)。
+
+- **只用 CPU**　可將上方建置行改為 `.\build.bat -DFABCLASH_CUDA=OFF`。不需 Isaac Sim。若要恢復 CUDA，請明確加上 `-DFABCLASH_CUDA=ON` 更新 CMake 快取。
+- **實體計量**　[requirements.txt](requirements.txt) 安裝 `manifold3d==4.0.0`（Apache-2.0），採用 CPU 的 Mesh64 布林運算。單純距離查詢不載入這個模組。無法載入時，需布林的位置和體積會保留原因與複核狀態。
+- **選配 CUDA**　預設會探測 CUDA 編譯器。啟用時需要相容的驅動、GPU、Toolkit 與 MSVC，預設為本機 GPU 編譯。GPU 只協助篩選，主要幾何運算在 CPU。
+- **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節進入 Inspect、Move、Measure。若要直接操作三維平移，把 `clean` 改為 `move`，按 `XYZ handles`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
+
+## 驗證三個情境
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py examples\interview\console.py drag layout precision columns structure audit
+if ($LASTEXITCODE -ne 0) { throw 'scenes failed' }
+& $py -m pytest tests -q -ra
+if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+& $py docs\check_refs.py
+if ($LASTEXITCODE -ne 0) { throw 'references failed' }
+```
+
+1. **拖曳與換位**　`drag` 的 1,000 mm 目標沒有違規，路徑仍受阻。`layout` 分別試算機台及推車，再同時移動兩件。雙物件方案由 12 筆降至 9 筆，原版維持 12 筆。方案只比較終點。
+2. **精密間隙**　`precision` 量測設備對支柱，依序短缺 1 µm、達標及多出 1 µm。`columns` 查詢 3 m 內全部支柱，共 334 對，其中 134 對跨樓。見[手冊第 2 節](docs/展示操作手冊.md)。
+3. **固定場景**　`plant` 原設計 25,483 件，23,794 對候選、0 筆政策違規。注錯後 12 筆。`structure` 只查設備對建築。`audit` 另查此範圍內可能有正體積的配對，兩者都找到機台與樓梯，合計 880.659 L。
+
+### 匯出與獨立核對
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py examples\interview\console.py details --json > .\build\details.json
+if ($LASTEXITCODE -ne 0) { throw 'export failed' }
+& $py bench\verify_details.py .\build\details.json
+if ($LASTEXITCODE -ne 0) { throw 'verification failed' }
+```
+
+`--json` 一次指定一個報表。`details` 核對政策清單中 12 筆的位置及量化大小，其中 8 筆正體積。`audit_all` 忽略豁免，連建築接合和虛擬保留區一起查，執行及輸出成本較高。注錯案例有 1,947 對可能的極薄交疊只取得體積上界，嚴格稽核為 `complete=false`。完整命令與判讀見[展示操作手冊](docs/展示操作手冊.md)。
+
+## 文件
+
+[效能驗收與重跑方式](docs/效能驗收.md)包含三種情境、1～1,000 件換位、密集干涉、CPU 與 CUDA 輔助比較及原始樣本。
+
+[程式導讀](docs/程式導讀.md)說明查詢流向和測試位置。[決策紀錄](docs/決策紀錄.md)說明選擇及何時改選。[開發日誌](docs/開發日誌.md)記錄Codex開發程式匯入、LLM 協作範圍與本次驗證。

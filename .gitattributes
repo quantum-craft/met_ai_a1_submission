@@ -1,0 +1,9 @@
+* text=auto
+*.bat text eol=crlf
+*.py text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.cu text eol=lf
+*.md text eol=lf
+examples/grid/*.obj text eol=lf
+examples/grid/*.fab text eol=lf
