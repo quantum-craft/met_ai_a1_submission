@@ -1,0 +1,8 @@
+# Build and run
+numpy>=2.0
+pybind11>=2.13
+# Tests and benchmarks
+pytest>=8
+matplotlib>=3.9
+Pillow>=8   # PNG validation in tests/test_demo_checks.py and the Kit self-test
+python-fcl>=0.7.0.8   # independent reference implementation (tests and bench_pair.py only)
