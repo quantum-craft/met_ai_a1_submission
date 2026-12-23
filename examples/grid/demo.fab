@@ -1,0 +1,18 @@
+# origin is at the shaft, z is up
+class structure
+class tool
+class pump
+class service
+rule tool pump 500000
+mesh plate solid opening.obj
+mesh pipe solid riser.obj
+box unit 0 0 0 1000000 1000000 2000000
+box partition 0 0 0 2000 2500000 2600000
+body slab_L01 plate structure 0 0 0 0 0
+body slab_L02 plate structure 0 0 6000000 0 0
+body shaft_pipe pipe service 0 0 -500000 20000 100
+body off_axis_pipe pipe service -1800000 0 -500000 20000 100
+body scanner unit tool 2000000 2000000 400000 0 800
+body pump_A unit pump 3500000 2000000 400000 0 200
+body cart unit service -4000000 -3500000 400000 50000 0
+body thin_wall partition structure 0 -4500000 200000 0 0

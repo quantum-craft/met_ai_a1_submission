@@ -1,0 +1,10 @@
+# Housing and motor overlap by 20 mm. Both are physical solids.
+class tool
+class barrier
+rule tool barrier 10000
+box housing 0 0 0 100000 100000 100000
+box motor 80000 20000 20000 180000 80000 80000
+box wall 0 0 0 5000 100000 100000
+body robot housing tool 0 0 0 12000 500
+part drive robot motor
+body stop wall barrier 192500 0 0 0 0

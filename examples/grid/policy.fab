@@ -1,0 +1,16 @@
+# micrometres. The deck is a solid. Only scanner / deck may rest on one another.
+class tool
+class pump
+class structure
+class maintenance
+rule tool pump 500000
+box floor -6000000 -6000000 -300000 6000000 6000000 0
+box unit -500000 -500000 0 500000 500000 2000000
+box door  -500000 500000 200000 500000 2000000 1700000
+box line -800000 0 0 800000 100000 100000
+body deck floor structure 0 0 0 0 0
+body scanner unit tool 0 0 0 0 0
+support scanner deck
+zone opening scanner door maintenance 100000 0
+body pump_A unit pump 1499000 0 100000 0 0
+body line_A line structure 0 2500000 1000000 0 0
