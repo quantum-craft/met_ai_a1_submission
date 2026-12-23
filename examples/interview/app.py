@@ -1,0 +1,1553 @@
+"""The interview demo in an NVIDIA Omniverse (Isaac Sim) window.
+
+Run from the project root with Isaac Sim's own Python:
+
+    C:\\isaacsim\\python.bat examples\\interview\\app.py
+    C:\\isaacsim\\python.bat examples\\interview\\app.py --scenario injected
+    C:\\isaacsim\\python.bat examples\\interview\\app.py --selftest out_dir
+
+The panel routes motion to a path query and an incremental endpoint trial.
+Inspection and measurement use revision-bound snapshots. The USD scene is
+display-only and never supplies poses for a collision decision.
+
+``--selftest`` drives the same callbacks the buttons call, saves a screenshot after each
+step and prints ``SELFTEST OK`` at the end.  It checks that the window works; the numbers
+themselves are pinned in tests/test_interview.py, without a window.
+
+The panel is in English because the font this application ships with has no Chinese
+glyphs (tried: they are drawn as question marks).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import os
+import sys
+import time
+
+parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+parser.add_argument(
+    "--scenario",
+    default="move",
+    choices=("clean", "injected", "move", "instrument", "review"),
+)
+parser.add_argument(
+    "--size", default="L", choices=("L",), help="fixed interview layout"
+)
+parser.add_argument(
+    "--render-scale",
+    type=float,
+    choices=(0.5, 0.75, 1.0),
+    default=1.0,
+    help="fraction of viewport pixels per axis, e.g. 0.75 for a smaller GPU",
+)
+parser.add_argument(
+    "--selftest",
+    metavar="DIR",
+    help="run the scripted check, save screenshots to DIR, exit",
+)
+parser.add_argument("--kit-child", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+
+if args.selftest and not args.kit_child:
+    from check_gui import run_checked
+
+    sys.exit(run_checked(args.selftest, args.scenario, args.render_scale))
+
+from isaacsim import (
+    SimulationApp,
+)  # noqa: E402  (must be created before any omni import)
+
+# One interactive viewport, no independently clocked sensors. On Isaac Sim 6.2
+# multi-tick retained memory even for A -> B -> A, and NGX retained memory
+# across *distinct* sizes. Use two light bounces to reduce noise without DLSS.
+kit = SimulationApp(
+    {
+        "headless": False,
+        "max_bounces": 2,
+        "extra_args": [
+            "--/rtx/hydra/supportMultiTickRate=false",
+            "--/ngx/enabled=false",
+        ],
+    }
+)
+
+import carb  # noqa: E402
+import numpy as np  # noqa: E402
+import omni.kit.app  # noqa: E402
+import omni.kit.renderer_capture  # noqa: E402
+import omni.ui as ui  # noqa: E402
+import omni.usd  # noqa: E402
+from omni.kit.viewport.utility import (
+    capture_viewport_to_file,
+    get_active_viewport_window,
+)  # noqa: E402
+from omni.kit.viewport.utility.camera_state import ViewportCameraState  # noqa: E402
+from pxr import Gf, Usd, UsdGeom  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path[:0] = [
+    os.path.join(ROOT, "python"),
+    os.path.dirname(os.path.abspath(__file__)),
+]
+
+import controller as ctl  # noqa: E402
+import usd_view  # noqa: E402
+from fabclash import fab  # noqa: E402
+import fabclash as fc  # noqa: E402
+import panel  # noqa: E402
+import presentation as present  # noqa: E402
+import inspection  # noqa: E402
+import motion  # noqa: E402
+from move_controls import MoveControls  # noqa: E402
+from kit_backend import load_backend  # noqa: E402
+
+# What the panel offers per scenario.  Offsets are millimetres from the home pose.
+PANEL = {
+    "clean": dict(presets=(), slider=0),
+    "injected": dict(presets=(), slider=0),
+    "move": dict(presets=(50, 180, 190, 210, 215, 1000), slider=1000),
+    "instrument": dict(presets=(100, 199, 200, 900), slider=1000),
+    "review": dict(presets=(0.4, 200), slider=300),
+}
+# Named camera positions (eye, target) in metres.  "cut" hides everything above that height.
+VIEWS = {
+    "clean": {
+        "Outside": ((-70, -100, 130), (80, 40, 30), None),
+        "Level 4 open": ((40, -50, 85), (85, 40, 24), 27.5),
+    },
+    "injected": {
+        "Outside": ((-70, -100, 130), (80, 40, 30), None),
+        "Level 4 open": ((40, -50, 85), (85, 40, 24), 27.5),
+    },
+    "move": {
+        "Under the slab": ((128.6, 68.2, 20.6), (133.6, 75.2, 23.6), None),
+        "Machine from above": ((125.0, 65.5, 33.0), (132.5, 75.5, 24.5), 27.5),
+        "Level 4 open": ((40, -50, 85), (85, 40, 24), 27.5),
+    },
+    "instrument": {
+        "Instrument": ((57.5, 4.5, 17.0), (53.0, 12.0, 7.0), 10.3),
+        "Level 1 open": ((0, -50, 60), (60, 30, 6), 10.3),
+    },
+    "review": {"Boxes": ((2.4, -3.6, 2.6), (0.5, 0.0, 0.4), None)},
+}
+STATUS_COLOUR = {  # omni.ui colours are 0xAABBGGRR
+    "CLEAR": 0xFF4CCC33,
+    "ACCEPTED": 0xFF4CCC33,
+    "UPDATED": 0xFFE0A040,
+    "BLOCKED": 0xFF3838CC,
+    "REVIEW": 0xFFD95AA6,
+    "STALE": 0xFF19A0FA,
+    "": 0xFFBBBBBB,
+}
+TARGET_LOOK = {
+    "CLEAR": "clear",
+    "ACCEPTED": "clear",
+    "BLOCKED": "blocked",
+    "REVIEW": "review",
+}
+
+
+def log(*parts):
+    print("[app]", *parts, flush=True)
+
+
+class App:
+    def __init__(self):
+        t0 = time.perf_counter()
+        self.demo = ctl.Demo(args.size, keep_geometry=True)
+        log(f"plant '{args.size}' generated in {time.perf_counter() - t0:.2f} s")
+        self.stage = omni.usd.get_context().get_stage()
+        # A stray click in the 3D view must not select (and outline) the whole plant.
+        omni.usd.get_context().set_pickable("/", False)
+        # A light at the camera: the plant is a closed building, a sky light would leave the inside black.
+        # Its default intensity (3000) bleaches every colour to pastel; 400 was chosen by eye from four tries.
+        carb.settings.get_settings().set("/rtx/useViewLightingMode", True)
+        carb.settings.get_settings().set("/rtx/viewLighting/intensity", 400.0)
+        self.view = usd_view.PlantView(self.stage)
+        self.viewport_window = get_active_viewport_window()
+        self.viewport = self.viewport_window.viewport_api
+        # The API can resize on every frame, bypassing the widget's mouse-up delay.
+        # Give the widget sole ownership of sizing, including docking and DPI changes.
+        self.viewport.fill_frame = False
+        resize = "/exts/omni.kit.widget.viewport/resize/"
+        carb.settings.get_settings().set(resize + "waitForMousePaused", 0)
+        carb.settings.get_settings().set(resize + "waitForMouseUp", True)
+        camera = UsdGeom.Camera(self.stage.GetPrimAtPath(self.viewport.camera_path))
+        self._lens = camera.GetFocalLengthAttr()
+        self._focal, self._aperture = (
+            self._lens.Get(),
+            camera.GetHorizontalApertureAttr().Get(),
+        )
+        self.overlay = usd_view.Overlay(self.viewport_window)
+        self.reply = self.accepted = None
+        self._quiet = self._detail = self._editing = False
+        self._slider_cancelled = False
+        self._column = False
+        self._comparison = self._return_camera = self.selected_row = None
+        self._drag_from = 0.
+        self.mode = ""
+        self.rows = []
+        self._rows_token = None
+        self._base_view = None
+        self._scope = "all"
+        self.frame = None
+        self.backend_error = ""
+        try:
+            md = load_backend(ROOT)
+            log("Mesh64 ready", md.__file__, "Kit NumPy", np.__version__)
+        except (ImportError, RuntimeError, OSError) as error:
+            self.backend_error = f"Volume unavailable. {error}"
+            log(self.backend_error)
+        self.inputs = MoveControls(self)
+        panel.build(self)
+        self.open(args.scenario)
+        self.inputs.keys.install()
+
+    def dock(self):
+        """Put the panel left of the viewport and close the panes the demo does not use."""
+        for name in ("Content", "Console", "Stage", "Property", "Render Settings"):
+            ui.Workspace.show_window(name, False)
+        target = ui.Workspace.get_window("Viewport")
+        if target:
+            self.window.dock_in(target, ui.DockPosition.LEFT, 0.34)
+
+    # ------------------------------------------------------------------ scenarios and views
+    def _capture(self):
+        self.inspector = inspection.Inspector(self.demo)
+        self.motion = motion.Motion(self.demo, self.inspector.snapshot)
+        self.frame = None
+
+    def open(self, name):
+        started = time.perf_counter()
+        same = not self._column and self.demo.scenario is not None and self.demo.scenario.name == name
+        self.overlay.remove_rail()
+        self.overlay.clear()
+        self._column = self._detail = self._editing = False
+        self._comparison = self._return_camera = self.selected_row = None
+        self._scope = "all"
+        sc = self.demo.open(name)
+        self.inputs.reset()
+        self.cuda_button.enabled = True
+        self._capture()
+        if same:
+            self.view.clear_inspection()
+            self.view.alternative(None)
+            self.view.isolate(False)
+            self.view.set_poses("committed", self.demo.poses())
+        else:
+            self.view.load(sc)
+        self.view.show_volumes(self.volumes.model.as_bool)
+        omni.usd.get_context().set_pickable("/", False)
+        self.reply = self.accepted = None
+        self.end_button.enabled = self.slider.enabled = bool(sc.subject)
+        self.replay_button.enabled = False
+        self.rule_button.enabled = name == "move"
+        settings = PANEL[name]
+        self._quiet = True
+        self.slider.max = float(max(settings["slider"], 1))
+        self._set_slider(0.)
+        self.preset_buttons.clear()
+        with self.preset_buttons:
+            for mm in settings["presets"]:
+                ui.Button(f"{mm:g}", clicked_fn=lambda v=mm: self.go(float(v)))
+        self._base_view = next(iter(VIEWS[name]))
+        self.look(self._base_view)
+        if sc.subject:
+            self.primary_box = self._box(sc.subject[0])
+            boxes = [self._box(i) for i in self.demo.members()]
+            lo, hi = np.min([lo for lo, _ in boxes], axis=0), np.max([hi for _, hi in boxes], axis=0)
+            self._subject_box = lo, hi
+            self.overlay.rail((lo + hi) * .5, sc.axis, self.slider.max / ctl.MM,
+                              self._rail_dragged, on_release=self._settle)
+            self.overlay.handle(0., "drag me")
+        self.id_a.model.set_value(11496 if name == "injected" else 0)
+        self.id_b.model.set_value(13692 if name == "injected" else 1)
+        self._mode("Move" if sc.subject else "Inspect")
+        self._clear_results()
+        self._show(None)
+        log(f"scenario '{name}' open in {time.perf_counter() - started:.2f} s")
+
+    def _mode(self, name):
+        sc = self.demo.scenario
+        panel.mode(self, name)
+        self.scenario_label.text = f"{sc.name}   /   {len(sc.model):,} objects, {len(sc.subject)} of them move"
+        self.rev_badge.text = f"REV  {self.demo.revision}   "
+        self.offset_label.text = f"Home offset (mm)   /   {sc.name}   /   {len(sc.subject)} linked"
+        self.alert.text = self.backend_error
+        self.view_buttons.clear()
+        with self.view_buttons:
+            if name != "Measure":
+                for label in VIEWS[sc.name]:
+                    ui.Button(label, clicked_fn=lambda v=label: self.look(v))
+                if name == "Move":
+                    ui.Button("Drag view", clicked_fn=self.drag_view)
+            else:
+                ui.Button("Return to plant", clicked_fn=lambda: self.switch_mode("Inspect"))
+        if name == "Move":
+            self.inputs.sync()
+        else:
+            self.inputs.paint()
+        self.picture_label.text = (
+            f"FP64 measurements. Static display rounding up to {self.view.display_error_mm * 1000:.1f} um. "
+            "Synthetic plant: positive components checked separately." if sc.name != "review"
+            else "Contact may be allowed. A REVIEW path cannot be committed."
+        )
+
+    def _clear_results(self):
+        self.layout_label.text = self.plant_label.text = self.legend_label.text = ""
+        self._list_rows([])
+        self.detail_box.visible = self.compare_button.enabled = False
+        self.original_button.enabled = self._comparison is not None
+
+    def open_scan(self, name):
+        self.open(name)
+        self.check_plant()
+
+    def switch_mode(self, name):
+        if name == self.mode:
+            return
+        self._restore_plant()
+        self.cancel()
+        if name == "Move" and not self.demo.scenario.subject:
+            self.open("move")
+            return
+        self._mode(name)
+        if name == "Inspect":
+            self.check_plant()
+        elif name == "Measure":
+            self.measure_column(25000)
+
+    def _restore_plant(self):
+        self._leave_detail(restore=True)
+        if self._column:
+            self._column = False
+            self.view.load(self.demo.scenario)
+            self.view.set_poses("committed", self.demo.poses())
+            self.view.show_volumes(self.volumes.model.as_bool)
+            self.look(self._base_view)
+        if self._comparison is not None:
+            self._comparison = None
+            self.view.alternative(None)
+            self.original_button.enabled = False
+            self.cuda_button.enabled = True
+            self.layout_label.text = ""
+
+    def _leave_detail(self, restore=False):
+        if not self._detail:
+            return
+        self._detail = False
+        self.selected_row = self._poses = None
+        self.detail_box.visible = self.compare_button.enabled = False
+        self.view.clear_inspection()
+        self.view.isolate(False)
+        self.overlay.clear()
+        self.inputs.paint()
+        self.legend_label.text = ""
+        if restore and self._return_camera is not None:
+            self._camera(*self._return_camera)
+        self._return_camera = None
+        if self.mode == "Move":
+            self._show(self.reply)
+            if self.frame:
+                self._end_summary(self._detail_state)
+        else:
+            self.pair_label.text = ""
+
+    def back(self):
+        if self._column:
+            self.switch_mode("Inspect")
+        else:
+            self._leave_detail(restore=True)
+
+    def look(self, label):
+        self._base_view = label
+        eye, target, cut = VIEWS[self.demo.scenario.name][label]
+        self._leave_detail()
+        self.view.cut_above(cut)
+        self._camera(eye, target)
+
+    def drag_view(self):
+        """A camera placed for dragging: square to the rail, with the rail across the picture.
+
+        In the other views one metre of rail is 70 to 120 pixels long, too short to drag
+        by hand.  This one looks from the side through a long lens, so the subject and the
+        whole rail fill about three quarters of the width whatever their size.
+        """
+        sc = self.demo.scenario
+        eye = next(iter(VIEWS[sc.name].values()))[0]
+        # The camera looks down from above, so the storeys above the subject must not be drawn.
+        cut = min(
+            (c for _, _, c in VIEWS[sc.name].values() if c is not None), default=None
+        )
+        if self.inputs.rail_value() is None:
+            self._leave_detail()
+            self.inputs.focus()
+            return
+        if not self.inputs.dirty and self.inputs.handles:
+            self.inputs.handles = False
+            self.inputs.coords.lock = None
+            self.inputs.sync()
+        lo, hi = self._subject_box
+        length = self.slider.max / ctl.MM
+        middle = 0.5 * (lo + hi) + sc.axis * (0.5 * length)
+        side = np.cross([0.0, 0.0, 1.0], sc.axis)  # horizontal, square to the rail
+        if (np.asarray(eye, dtype=float) - middle) @ side < 0:
+            side = -side  # prefer the side the scenario's first view looks from
+        extent = hi - lo
+        width = 1.3 * (abs(extent @ sc.axis) + length)  # what the picture should span
+        distance = max(2.2 * width, 0.5 * abs(extent @ side) + 1.5)
+        self._leave_detail()
+        self.view.cut_above(cut)
+        # Look down from one side or the other, steeper if something stands in the way.
+        # The aim point is the top of the subject, so that the floor it stands on does not count.
+        top = np.array([middle[0], middle[1], hi[2]])
+        choices = []
+        for degrees in (35.0, 50.0, 65.0):
+            for sign in (1.0, -1.0):
+                up = np.radians(degrees)
+                place = (
+                    middle
+                    + sign * side * (distance * np.cos(up))
+                    + np.array([0.0, 0.0, distance * np.sin(up)])
+                )
+                choices.append((self.view.blockers(place, top), degrees, -sign, place))
+        blocked, degrees, _, place = min(choices, key=lambda c: c[:3])
+        log(
+            f"drag view: {degrees:.0f} degrees down from {place.round(1).tolist()}, {blocked} objects in the way"
+        )
+        self._camera(place, middle, focal=self._aperture * distance / width)
+
+    def _camera(self, eye, target, focal=None):
+        """Aim the viewport camera.  ``focal`` is for the drag view; every other view uses the lens it started with."""
+        # The viewport camera lives in the session layer, which outranks the layer the plant is written to.
+        with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
+            self._lens.Set(float(self._focal if focal is None else focal))
+        state = ViewportCameraState(str(self.viewport.camera_path), self.viewport)
+        state.set_position_world(Gf.Vec3d(*map(float, eye)), True)
+        state.set_target_world(Gf.Vec3d(*map(float, target)), True)
+
+    # ------------------------------------------------------------------ whole plant
+    def check_plant(self, scope="all"):
+        self._leave_detail(restore=True)
+        self._scope = scope
+        alt = self._comparison
+        if alt:
+            report = alt["report" if scope == "all" else "structure_report"]
+            snapshot = alt["snapshot"]
+        else:
+            report, snapshot = self.inspector.scan(scope), self.inspector.snapshot
+        self._report = report
+        label = "Whole plant" if scope == "all" else "Equipment x building"
+        summary = (f"{report['objects']:,} objects, {self.demo.scenario.model.summary()['world_triangles']:,} triangles"
+                   if scope == "all" else f"{report['objects']:,} objects")
+        self.plant_label.text = (
+            f"{label}    /    {report['pose_kind']}\n{summary}\n"
+            f"{report['possible_pairs']:,} possible pairs\n"
+            f"{report['candidates']:,} of them reached the exact query\n"
+            f"{len(report['rows'])} violations    |    {report['pending_count']} pending    |    "
+            f"{report['bounded_volume_count']} volume bounds\n"
+            f"Policy rows    /    {'complete' if report['complete'] else 'REVIEW'}"
+        )
+        self._list_rows(report["rows"], snapshot, label)
+        self.original_button.enabled = bool(alt)
+        log("plant check", scope, len(self.rows), "violations", report["complete"])
+
+    def compare_layout(self):
+        if not self._can_compare():
+            return
+        result = self.inspector.compare()
+        self._leave_detail(restore=True)
+        self._comparison = result
+        self.cuda_button.enabled = False
+        self.view.alternative(result["poses"])
+        self.check_plant(self._scope)
+        self.layout_label.text = (
+            f"{result['target_id']}   /   End pose only - path not checked\n"
+            f"All {result['before_count']} -> {result['after_count']}   |   Equipment x building "
+            f"{result['before_structure']} -> {result['after_structure']}\n"
+            "Resolved #11496 / #13692. Original unchanged."
+        )
+        self.original_button.enabled = True
+        # Keep both objects visible in the proposed positions, even when the
+        # scoped violation list is now empty.
+        sn = result["snapshot"]
+        self._inspect(sn, fc.measure_interference(sn, *inspection.STAIR_PAIR))
+        log("alternative", self.layout_label.text)
+
+    def original(self):
+        if self._comparison is None:
+            return
+        self._restore_plant()
+        self.check_plant(self._scope)
+        self.show_row(next(i for i, r in enumerate(self.rows) if (r["a"], r["b"]) == inspection.STAIR_PAIR))
+
+    def _can_compare(self):
+        r = self.selected_row
+        return bool(self.mode == "Inspect" and r and self._comparison is None
+                    and r["scene_id"] == "injected" and r["pose_kind"] == "committed"
+                    and (r["a"], r["b"]) == inspection.STAIR_PAIR)
+
+    def compare_cuda(self):
+        if self._comparison:
+            return
+        self._leave_detail(restore=True)
+        self._scope = "all"
+        self._list_rows([])
+        c = self.demo.compare_cuda()
+        if not c.available:
+            self.plant_label.text = (
+                f"CUDA unavailable ({c.reason}). CPU checks remain available."
+            )
+            return c
+        self.plant_label.text = (
+            f"CPU only {c.cpu_ms:.2f} ms, CPU + CUDA filter {c.cuda_ms:.2f} ms\n(medians of {c.rounds} runs each, the same "
+            f"{c.violations} violations every time)\n{c.candidates:,} candidate pairs: the GPU proved {c.proved_clear:,} far "
+            f"enough apart,\n{c.sent_back:,} went back to the CPU in double precision"
+        )
+        log(
+            f"cuda: cpu {c.cpu_ms:.2f} ms, cuda {c.cuda_ms:.2f} ms, {c.violations} violations"
+        )
+        return c
+
+    def _list_rows(self, rows, snapshot=None, label=""):
+        """The callbacks capture a list generation and pair identity, never a row number alone."""
+        self.rows = rows
+        self._rows_snapshot = snapshot
+        self._list_label = label
+        self.filters.visible = snapshot is not None and bool(rows)
+        self.filter_rows("All")
+
+    def filter_rows(self, category):
+        rows, snapshot = self.rows, self._rows_snapshot
+        indices = present.visible_rows(rows, category)
+        if self.selected_row and not any(present.row_key(rows[i]) == present.row_key(self.selected_row)
+                                         for i in indices):
+            self._leave_detail(restore=True)
+        self.rows_title.text = (f"{self._list_label}   /   {category}   /   {len(indices)} of {len(rows)} pairs"
+                                if self._list_label else "")
+        self.rows_frame.visible = bool(indices)
+        token = self._rows_token = object()
+        self.rows_frame.clear()
+        if not indices:
+            return
+        self.rows_frame.scroll_y = 0
+        with self.rows_frame:
+            with ui.VStack(spacing=3, height=0):
+                for k in indices:
+                    r = rows[k]
+                    button = ui.Button(
+                        present.row_text(r), height=40, enabled=snapshot is not None,
+                        clicked_fn=lambda i=k, key=present.row_key(r): self.show_row(i, token, key),
+                        style={"Button.Label": {"alignment": ui.Alignment.LEFT, "font_size": 13}},
+                    )
+                    button.tooltip = present.row_text(r)
+                    button.set_mouse_double_clicked_fn(
+                        lambda _x, _y, b, _m, i=k, key=present.row_key(r):
+                        self.show_row(i, token, key, close=True) if b == 0 else None)
+
+    def show_row(self, k, token=None, key=None, close=False):
+        if (token is not None and token is not self._rows_token) or self._rows_snapshot is None:
+            return
+        if k < 0 or k >= len(self.rows):
+            return
+        row = self.rows[k]
+        if key is not None and key != present.row_key(row):
+            return
+        self._inspect(self._rows_snapshot, row)
+        if close:
+            self.focus()
+
+    def _inspect(self, sn, row):
+        source = sn.context()
+        if not self._column:
+            if not sn.is_current(self.demo.scenario.editor):
+                return
+            if source["pose_kind"] == "target" and not self.motion.is_current(source["target_id"]):
+                return
+            if source["pose_kind"] == "alternative" and (
+                    not self._comparison or sn is not self._comparison["snapshot"]):
+                return
+        if not self._detail:
+            camera = ViewportCameraState(str(self.viewport.camera_path), self.viewport)
+            self._return_camera = (tuple(camera.position_world), tuple(camera.target_world), self._lens.Get())
+        self.overlay.clear()
+        self.overlay.rail_visible(False)
+        self.inputs.gizmo.clear()
+        self.view.set_look("target", None)
+        self.view.set_look("stop", None)
+        self.view.clear_inspection()
+        self.selected_row = self._poses = None
+        self._detail = True
+        self._isolate, self._show_overlap, self._only = True, True, False
+        self._region = 0
+        try:
+            self._poses, self.selected_row = inspection.selected(sn, row)
+        except (RuntimeError, ValueError, ImportError) as exc:
+            self._leave_detail(restore=True)
+            self.alert.text = f"REVIEW    /    {exc}"
+            return
+        self.alert.text = self.backend_error
+        if self.selected_row.get("intersection_mesh"):
+            # A thin slice inside a slab may be completely occluded, even with
+            # transparent shells. Allow restoring both sources with Show pair.
+            size = self.selected_row["region_size_m"]
+            self._only = min(size) < .02 * max(size)
+        if not self._column:
+            self.id_a.model.set_value(row["a"])
+            self.id_b.model.set_value(row["b"])
+        self._paint_selection()
+        self.focus(close=False)
+
+    def _paint_selection(self):
+        r = self.selected_row
+        if r is None:
+            return
+        has_mesh = bool(r.get("intersection_mesh") and r["complete"])
+        self.view.inspection(self._poses, r, show=self._show_overlap, only=self._only)
+        self.view.isolate(self._isolate)
+        self.detail_box.visible = True
+        self.focus_button.enabled = present.camera_for(r) is not None
+        self.isolate_button.text = "Context" if self._isolate else "Isolate"
+        self.isolate_button.enabled = not self._only and not self._column
+        self.only_button.text = "Show pair" if self._only else "Overlap only"
+        self.show_button.text = "Hide overlap" if self._show_overlap else "Show overlap"
+        self.show_button.enabled = self.only_button.enabled = has_mesh
+        self.region_button.enabled = has_mesh and len(r["regions"]) > 1
+        self.compare_button.enabled = self._can_compare()
+        self.overlay.clear()
+        self.pair_label.text = present.detail_text(r, self._region)
+        self.legend_label.text = "Overlap only" if self._only else "A blue   /   B yellow"
+        if self.mode == "Inspect" and not self._can_compare() and not self._comparison:
+            self.legend_label.text += "   /   Inspect only"
+        if not r["complete"]:
+            self.legend_label.text = "REVIEW   /   No verified marker"
+            return
+        if has_mesh:
+            part = r["regions"][self._region]
+            if self._show_overlap:
+                self.legend_label.text += "   /   Red overlap   /   White interior point"
+                self.overlay.marker(part["point_m"], f"{self._region+1}/{len(r['regions'])}   "
+                                    f"{present.volume(part['overlap_m3'])}")
+        elif r.get("pa_m") is not None and r.get("surface_gap_m") is not None:
+            color = (.24, .93, .56) if r["verdict"] == "CLEAR" else (1., .73, .19)
+            gap = f"{r['surface_gap_m'] * 1000:.3f} mm"
+            if r.get("shortfall_m"):
+                gap += f"   SHORT {r['shortfall_m'] * 1000:.3f} mm"
+            if r["point_kind"] == "contact":
+                self.overlay.marker(r["pa_m"], gap)
+            else:
+                self.overlay.measure(r["pa_m"], r["pb_m"], gap, color)
+
+    def focus(self, close=True):
+        if self.selected_row:
+            camera = present.camera_for(self.selected_row, close=close, region=self._region)
+            if camera is not None:
+                self._camera(*camera)
+
+    def isolate(self):
+        self._isolate = not self._isolate
+        self._paint_selection()
+
+    def toggle_intersection(self):
+        self._only, self._show_overlap = False, not self._show_overlap
+        self._paint_selection()
+
+    def intersection_only(self):
+        self._only, self._show_overlap = not self._only, True
+        self._paint_selection()
+
+    def next_region(self):
+        if self.selected_row and self.selected_row["regions"]:
+            self._region = (self._region + 1) % len(self.selected_row["regions"])
+            self._show_overlap = True
+            self._paint_selection()
+            self.focus()
+
+    def measure_column(self, um):
+        self._leave_detail()
+        self._clear_results()
+        try:
+            sc, sn, row = inspection.column(um)
+        except (ValueError, TypeError, OverflowError) as exc:
+            self.alert.text = f"Invalid column test    /    {exc}"
+            return
+        self.gap_field.model.set_value(um)
+        self._column = True
+        self.view.load(sc)
+        self.scenario_label.text = "Standalone column test    /    Plant unchanged"
+        self.picture_label.text = "FP64 gap, in metres. The drawing cannot resolve a micrometre."
+        self._inspect(sn, row)
+
+    def measure_ids(self):
+        a, b = self.id_a.model.as_int, self.id_b.model.as_int
+        self._restore_plant()
+        self._mode("Measure")
+        self._clear_results()
+        try:
+            sn = self.inspector.snapshot
+            row = fc.measure_interference(sn, a, b)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            self.alert.text = f"Invalid committed pair    /    {exc}"
+            return
+        self._inspect(sn, row)
+
+    def _box(self, i):
+        """World box of object i at its committed pose."""
+        m = self.demo.scenario.model
+        lo, hi = (np.asarray(v, dtype=float) for v in m.dims(m.mesh_names[m.mesh[i]]))
+        corners = np.array(
+            [
+                [x, y, z]
+                for x in (lo[0], hi[0])
+                for y in (lo[1], hi[1])
+                for z in (lo[2], hi[2])
+            ]
+        )
+        pose = self.demo.pose(i)
+        world = corners @ pose[:3, :3].T + pose[:3, 3]
+        return world.min(axis=0), world.max(axis=0)
+
+    # ------------------------------------------------------------------ moving the subject
+    def _set_slider(self, mm):
+        self._quiet = True
+        try:
+            self.slider.model.set_value(float(mm))
+        finally:
+            self._quiet = False
+
+    def _slider_began(self, _model):
+        if self._quiet or self.mode != "Move" or not self.slider.enabled:
+            return
+        self._slider_cancelled = False
+        self._editing = True
+        self.commit_button.enabled = False
+
+    def _slider_ended(self, _model):
+        if self._slider_cancelled:
+            self._slider_cancelled = False
+            if not self.inputs.dirty:
+                self.inputs.sync()
+            return
+        if not self._editing:
+            return
+        self._editing = False
+        self.inputs.sync()
+        self._settle()
+
+    def _slider_moved(self, model):
+        if not self._quiet and not self._slider_cancelled and self.mode == "Move" and self.slider.enabled:
+            self.preview(model.as_float)
+
+    def _rail_dragged(self, metres):
+        if metres is None:
+            self._drag_from = self.inputs.rail_value()
+            self.commit_button.enabled = False
+            return
+        if self._drag_from is None:
+            return
+        mm = float(np.clip(self._drag_from + metres * ctl.MM, 0., self.slider.max))
+        self.preview(mm)
+
+    def preview(self, mm):
+        if self.inputs.dirty:
+            return
+        previous = self.inputs.coords.um
+        self.inputs.coords.set_mm(self.demo.rail_xyz_mm(mm))
+        if (self.frame and self.inputs.coords.um == previous and not self.inputs.dirty
+                and self.inputs.coords.mm == self.frame["xyz_mm"]
+                and self.motion.is_current(self.frame["target_id"])):
+            return
+        self.preview_target()
+
+    def preview_target(self):
+        self._leave_detail(restore=True)
+        self.commit_button.enabled = False
+        self.plant_label.text = ""
+        self.alert.text = self.backend_error
+        self.inputs.sync()
+        try:
+            reply, self.frame = self.motion.preview_xyz(self.inputs.coords.mm)
+        except (RuntimeError, ValueError) as exc:
+            self.cancel()
+            self.alert.text = f"REVIEW    /    {exc}"
+            return
+        self._show(reply)
+        rows = self.frame["affected"]
+        self._list_rows(rows, label=f"Pending   /   {self.frame['target_id']}")
+        self._end_summary("Pending release")
+
+    def _end_summary(self, state):
+        f = self.frame
+        self._detail_state = state
+        d = f["delta"]
+        self.end_label.text = (
+            f"End pose    {f['end_status']}    /    {state}    /    {len(f['affected'])} affected\n"
+            f"From {f['delta_from_target_id'] or 'committed'}    +{len(d['added'])} new    "
+            f"-{len(d['resolved'])} resolved    {len(d['changed'])} changed"
+        )
+
+    def _settle(self):
+        if self.frame is None or self.mode != "Move" or self.inputs.busy or self.inputs.dirty:
+            return
+        tid = self.frame["target_id"]
+        if not self.motion.is_current(tid):
+            return
+        try:
+            sn, rows = self.motion.settle(tid)
+        except (ValueError, RuntimeError) as exc:
+            self.cancel()
+            self.alert.text = f"REVIEW    /    {exc}"
+            return
+        if not self.motion.is_current(tid):
+            return
+        self._list_rows(rows, sn, f"End pose   /   {tid}")
+        self._end_summary("Measured" if all(r["complete"] for r in rows) else "Review details")
+        self.commit_button.enabled = self._can_commit()
+
+    def _can_commit(self):
+        return bool(self.mode == "Move" and self.frame and not self.inputs.busy
+                    and not self.inputs.dirty and self.motion.can_commit_xyz(
+                        self.inputs.coords.mm, self.frame["target_id"]))
+
+    def go(self, mm):
+        self.preview(mm)
+        self._settle()
+
+    def cancel(self):
+        self.overlay.cancel_drag()
+        self._slider_cancelled |= self._editing
+        self._editing = False
+        self._leave_detail(restore=True)
+        self.motion.cancel()
+        self.frame = None
+        self._clear_results()
+        self.inputs.cancel()
+        self._show(None)
+        self.alert.text = self.backend_error
+
+    def commit(self):
+        if not self._can_commit():
+            self.commit_button.enabled = False
+            return
+        self._leave_detail(restore=True)
+        self.commit_button.enabled = False
+        xyz = self.inputs.coords.mm
+        reply = self.motion.commit_xyz(xyz, self.frame["target_id"])
+        self.frame = None
+        self._clear_results()
+        if reply.status == "ACCEPTED":
+            self.accepted = reply
+            self.replay_button.enabled = True
+            self.view.set_poses("committed", self.demo.poses())
+            self._capture()
+        self._show(reply)
+        log("commit", f"{xyz} mm:", ctl.describe(reply))
+
+    def replay(self):
+        if self.accepted is None:
+            return
+        self.cancel()
+        xyz, revision = self.accepted.xyz_mm, self.accepted.based_on
+        reply = self.demo.commit_xyz(xyz, revision=revision, epoch=self.accepted.epoch)
+        self._show(reply)
+        log("replay", f"{xyz} mm at revision {revision}:", ctl.describe(reply))
+
+    def end_pose_only(self):
+        if not self.demo.scenario.subject or self.inputs.dirty or self.inputs.busy:
+            return
+        if not self.frame or not self.motion.is_current(self.frame["target_id"]):
+            self.preview_target()
+        self._settle()
+        if not self.frame:
+            return
+        mm = self.inputs.rail_value()
+        target = f"{mm:g}" if mm is not None else str(self.inputs.coords.mm)
+        text = f"End pose alone at {target} mm: {self.frame['after_count']} violations in the whole plant."
+        if self.rows:
+            r = self.rows[0]
+            text += f" First affected: {r['status']} #{r['a']} / #{r['b']}"
+            if r["surface_gap_m"] is not None and r["required_m"] is not None:
+                text += f", {r['surface_gap_m'] * 1000:.3f} mm of {r['required_m'] * 1000:.0f} mm"
+        self.end_label.text = text
+        log(text)
+
+    def tighten_rule(self):
+        if self.demo.scenario.name != "move" or not self.rule_button.enabled:
+            return
+        self.cancel()
+        reply = self.demo.set_rule(fab.STRUCT, fab.PIPE, 40.)
+        self.rule_button.enabled = reply.status != "UPDATED"
+        self._capture()
+        self._show(reply)
+        log("rule", ctl.describe(reply))
+
+    # ------------------------------------------------------------------ showing a reply
+    def _show(self, reply):
+        # A what-if belongs to a single target. Whole-plant results belong to a revision.
+        self.end_label.text = ""
+        self.overlay.clear()
+        self.commit_button.enabled = self._can_commit()
+        self.rev_badge.text = f"REV  {self.demo.revision}   "
+        self.cancel_button.enabled = bool(reply) or self.inputs.dirty
+        self.reply = reply
+        demo = self.demo
+        xyz = demo.committed_xyz_mm()
+        offset = demo.rail_offset_mm(xyz)
+        value = f"{offset:.3f}" if offset is not None else " / ".join(f"{v:.3f}" for v in xyz)
+        self.revision_label.text = f"revision {demo.revision}   committed offset {value} mm"
+        if reply is None:
+            (
+                self.status_label.text,
+                self.reason_label.text,
+                self.numbers_label.text,
+                self.pair_label.text,
+            ) = ("", "", "", "")
+            self.view.set_look("target", None)
+            self.view.set_look("stop", None)
+            return
+        self.status_label.text = reply.status
+        self.status_label.style = {
+            "font_size": 28,
+            "color": STATUS_COLOUR.get(reply.status, STATUS_COLOUR[""]),
+        }
+        self.reason_label.text = ("Path    /    " if reply.command == "preview" else "") + ctl.REASONS[reply.reason]
+        if reply.status == "UPDATED":
+            self.reason_label.text += " Preview again before committing."
+        numbers = f"{reply.command}, checked against revision {reply.based_on}, {reply.ms:.3f} ms"
+        if reply.offset_mm is not None:
+            numbers = f"target {reply.offset_mm:.3f} mm. " + numbers
+        elif reply.xyz_mm is not None:
+            numbers = f"target XYZ {reply.xyz_mm} mm. " + numbers
+        if reply.proven_mm is not None and reply.status == "BLOCKED":
+            numbers += f". Proven clear for {reply.proven_mm:.3f} mm of path"
+            if reply.stop_xyz_mm is not None:
+                value = (f"{reply.stop_mm:.3f}" if reply.stop_mm is not None else
+                         " / ".join(f"{v:.3f}" for v in reply.stop_xyz_mm))
+                numbers += f", up to offset {value} mm"
+        if reply.violations is not None:
+            numbers += f". Violations in the plant now: {reply.violations}"
+        self.numbers_label.text = numbers
+        limit = reply.limit
+        if limit is None:
+            self.pair_label.text = ""
+        else:
+            self.pair_label.text = (
+                f"#{limit.a} {limit.name_a} / #{limit.b} {limit.name_b}: {limit.distance_mm:.3f} mm, "
+                f"required {limit.required_mm:.3f} mm"
+                + ("" if limit.violating else " (still outside the limit)")
+            )
+            self.overlay.measure(
+                limit.point_a,
+                limit.point_b,
+                f"{limit.distance_mm:.3f} mm, required {limit.required_mm:.3f} mm",
+                (0.9, 0.25, 0.25) if limit.violating else (1.0, 0.75, 0.1),
+            )
+        # The subject is drawn up to three times: committed (always), the requested target,
+        # and, when the path was stopped short of it, the last pose that has a proof.
+        if reply.xyz_mm is None or reply.status == "STALE":
+            self.view.set_look("target", None)
+            self.view.set_look("stop", None)
+            return
+        moved = np.linalg.norm(np.subtract(reply.xyz_mm, xyz)) > 1e-9
+        self.view.set_poses("target", demo.targets_xyz(reply.xyz_mm))
+        look = TARGET_LOOK.get(reply.status)
+        if self.frame and self.frame["end_status"] == "CLEAR" and reply.status == "BLOCKED":
+            look = "endpoint"
+        self.view.set_look("target", look if moved else None)
+        stopped = (
+            reply.status == "BLOCKED"
+            and reply.stop_xyz_mm is not None
+            and (reply.proven_mm or 0.) > 0
+        )
+        if stopped:
+            self.view.set_poses("stop", demo.targets_xyz(reply.stop_xyz_mm))
+        self.view.set_look("stop", "stop" if stopped else None)
+
+    # ------------------------------------------------------------------ scripted check
+    def selftest(self, out):
+        """Walk the operating manual (docs/展示操作手冊.md, section 4) step by step and check what the panel says.
+
+        Exercise representative controls, the slider, the rail and the dock
+        splitter with Kit input events. Also invoke callbacks directly for
+        exact target values and verify the UI against the expected results.
+        """
+        os.makedirs(out, exist_ok=True)
+        capture = omni.kit.renderer_capture.acquire_renderer_capture_interface()
+        omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate(
+            "omni.kit.ui_test", True
+        )
+        ui_test = importlib.import_module("omni.kit.ui_test")
+
+        def frames(n):
+            times = []
+            for _ in range(n):
+                t0 = time.perf_counter()
+                kit.update()
+                times.append((time.perf_counter() - t0) * 1000)
+            return np.array(times)
+
+        def shot(name):
+            frames(20)
+            capture.capture_next_frame_swapchain(os.path.join(out, name + ".png"))
+            capture_viewport_to_file(
+                self.viewport, os.path.join(out, name + "_viewport.png")
+            )
+            frames(8)
+            log("shot", name)
+
+        def expect(what, got, want):
+            if got != want:
+                raise AssertionError(f"{what}: got {got!r}, expected {want!r}")
+
+        def shows(step, label, *parts):
+            """The panel text of this step must contain every one of ``parts``."""
+            for part in parts:
+                if part not in label.text:
+                    raise AssertionError(
+                        f"manual {step}: the panel says {label.text!r}, expected to find {part!r}"
+                    )
+            log(f"manual {step}: ok")
+
+        def on_screen(mm):
+            ndc = self.viewport.world_to_ndc.Transform(
+                Gf.Vec3d(*map(float, self.overlay.handle_position(mm / ctl.MM)))
+            )
+            frame = self.viewport_window.frame
+            return ui_test.Vec2(
+                frame.screen_position_x + (ndc[0] + 1) / 2 * frame.computed_width,
+                frame.screen_position_y + (1 - ndc[1]) / 2 * frame.computed_height,
+            )
+
+        def drive(event):
+            task = asyncio.ensure_future(event)
+            while not task.done():
+                kit.update()
+            task.result()
+
+        def drag(from_mm, to_mm):
+            """Press the left button on the rail, move in 8 steps, release.  Returns where the slider ended up."""
+            drive(
+                ui_test.emulate_mouse_drag_and_drop(
+                    on_screen(from_mm), on_screen(to_mm)
+                )
+            )
+            frames(5)
+            return self.slider.model.as_float
+
+        def reset():  # the Reset scenario button
+            self.open(self.demo.scenario.name)
+
+        from omni.kit.ui_test.input import MouseEventType, emulate_mouse
+
+        def click(widget):
+            frames(4)
+            point = ui_test.Vec2(widget.screen_position_x + widget.computed_width / 2,
+                                 widget.screen_position_y + widget.computed_height / 2)
+            drive(emulate_mouse(MouseEventType.MOVE, point))
+            frames(3)
+            drive(emulate_mouse(MouseEventType.LEFT_BUTTON_DOWN))
+            frames(2)
+            drive(emulate_mouse(MouseEventType.LEFT_BUTTON_UP))
+            frames(5)
+
+        frames(60)
+        from kit_move_checks import move_checks
+        move_checks(self, expect, shows, shot, frames, click, drive)
+        from kit_checks import workspace_checks
+        workspace_checks(self, expect, shows, shot, frames, click)
+        # Check a delivered frame, since writing a resize request can succeed
+        # even when the renderer has stopped producing images.
+        window = importlib.import_module("omni.appwindow").get_default_app_window()
+        w, h = window.get_size()
+        initial = self.check_viewport_fit()
+        try:
+            for dx in range(2, 242, 2):
+                window.resize(w - dx, h - dx // 2)
+                frames(2)
+                if dx % 40 == 0:
+                    frames(16)
+                    log("resize probe", window.get_size(), self.check_viewport_fit())
+            if self.check_viewport_fit() == initial:
+                raise AssertionError("Viewport did not follow the window resize")
+        finally:
+            window.resize(w, h)
+            frames(20)
+        expect("restored viewport", self.check_viewport_fit(), initial)
+
+        # Grab the actual splitter and pause longer than Kit's default 10-frame
+        # mouse-pause timeout. Only releasing the button should resize the texture.
+        panel = ui.Workspace.get_window("fabclash")
+        pane = ui.Workspace.get_window("Viewport")
+        dock_width = ui.Workspace.get_dock_id_width(panel.dock_id)
+        x = (panel.position_x + panel.width + pane.position_x) / 2
+        y = pane.position_y + pane.height / 2
+        handle = self.viewport.frame_info["viewport_handle"]
+        drive(emulate_mouse(MouseEventType.MOVE, ui_test.Vec2(x, y)))
+        frames(5)
+        drive(emulate_mouse(MouseEventType.LEFT_BUTTON_DOWN))
+        try:
+            frames(6)
+            for dx in (20, 40, 60, 80):
+                drive(emulate_mouse(MouseEventType.MOVE, ui_test.Vec2(x + dx, y)))
+                frames(20)
+                expect(
+                    "same viewport while holding splitter",
+                    self.viewport.frame_info["viewport_handle"],
+                    handle,
+                )
+                expect(
+                    "same texture while holding splitter",
+                    self.viewport.resolution,
+                    initial,
+                )
+        finally:
+            drive(emulate_mouse(MouseEventType.LEFT_BUTTON_UP))
+        frames(24)
+        released = self.check_viewport_fit()
+        if released[0] >= initial[0]:
+            raise AssertionError("Splitter did not shrink the viewport")
+        log(
+            "splitter release",
+            initial,
+            "->",
+            released,
+            "handles",
+            handle,
+            "->",
+            self.viewport.frame_info["viewport_handle"],
+        )
+        ui.Workspace.set_dock_id_width(panel.dock_id, dock_width)
+        frames(24)
+        expect("restored splitter", self.check_viewport_fit(), initial)
+        log(
+            f"{self.view.prototypes} prototypes; display error bound {self.view.display_error_mm:.4f} mm"
+        )
+
+        # ---- 4.1 the whole plant (scenario 3)
+        self.open("clean")
+        for button in (
+            self.end_button,
+            self.commit_button,
+            self.replay_button,
+            self.rule_button,
+        ):
+            expect("no movement controls on static plant", button.enabled, False)
+        self.commit()
+        self.end_pose_only()
+        expect("empty commands ignored", self.demo.revision, 0)
+        self.check_plant()
+        shows(
+            "4.1-1",
+            self.plant_label,
+            "25,483 objects, 19,902,056 triangles",
+            "324,678,903 possible pairs",
+            "23,794 of them reached the exact query",
+            "0 violations",
+        )
+        shot("01_clean_outside")
+        self.look("Level 4 open")
+        shot("02_clean_level4")
+        t = frames(200)
+        log(
+            f"frame time, level 4 open: median {np.median(t):.1f} ms, p95 {np.percentile(t, 95):.1f} ms"
+        )
+        self.open("injected")
+        self.check_plant()
+        shows("4.1-3", self.plant_label, "12 violations")
+        expect("rows in the list", len(self.rows), 12)
+        shot("03_injected_list")
+        for step, k, status, name_a, name_b, gap in (
+            ("4.1-4", 0, "hard", "slab", "riser", None),
+            (
+                "4.1-5",
+                11,
+                "clearance",
+                "pump",
+                "precision_3",
+                "5100.000 mm, required 6000 mm",
+            ),
+            ("4.1-6", 7, "contained", "egress", "hanging", None),
+        ):
+            row = self.rows[k]
+            expect(f"manual {step}: status of row {k + 1}", row["status"], status)
+            if name_a not in row["name_a"] or name_b not in row["name_b"]:
+                raise AssertionError(
+                    f"manual {step}: row {k + 1} is {row['name_a']} / {row['name_b']}"
+                )
+            self.show_row(k)
+            shows(step, self.pair_label, status)
+            if gap:
+                shows(step, self.pair_label, gap)
+            shot(f"04_violation_{k}")
+        self.look("Outside")
+        expect("no selected pair in overview", self.pair_label.text, "")
+
+        # ---- 4.2 CUDA
+        comparison = self.compare_cuda()
+        if comparison.available:
+            shows(
+                "4.2-1",
+                self.plant_label,
+                "the same 12 violations",
+                "23,815 candidate pairs",
+                "the GPU proved 9,459",
+                "14,356 went back",
+            )
+        else:
+            shows("4.2-1", self.plant_label, "CUDA unavailable")
+        shot("05_cuda")
+
+        # ---- 4.3 moving a machine (scenarios 1 and 2)
+        self.open("move")
+        shows("4.3-1", self.scenario_label, "16 of them move")
+        frames(25)
+        slider = self.slider
+        def slider_point(fraction):
+            return ui_test.Vec2(slider.screen_position_x + fraction * slider.computed_width,
+                                slider.screen_position_y + slider.computed_height / 2)
+
+        for start, end, clear in ((.07, .23, False), (.23, .09, True)):
+            drive(ui_test.emulate_mouse_drag_and_drop(slider_point(start), slider_point(end)))
+            frames(5)
+            log("slider release", slider.model.as_float, self.end_label.text, self.inputs.busy, self.inputs.dirty)
+            expect("slider settled", self._rows_snapshot is not None, True)
+            expect("permission after slider release", self.commit_button.enabled, clear)
+            expect("slider preview only", self.demo.revision, 0)
+        self.cancel()
+        self.go(1000.0)
+        expect("manual 4.3-2: status", self.status_label.text, "BLOCKED")
+        shows("4.3-2", self.numbers_label, "Proven clear for 184.995 mm")
+        limit = self.reply.limit
+        lines = self.demo.scenario.subject[2:]
+        if (
+            not limit
+            or limit.name_a != "slab"
+            or limit.b not in lines
+            or limit.name_b != "hookup"
+        ):
+            raise AssertionError("expected a slab and one of the moving lines")
+        shows(
+            "4.3-2",
+            self.pair_label,
+            f"#{limit.a} slab / #{limit.b} hookup: 25.005 mm, required 25.000 mm (still outside the limit)",
+        )
+        self.end_pose_only()
+        shows("4.3-3", self.end_label, "End pose alone at 1000 mm: 0 violations")
+        shot("06_move_1000_blocked")
+        self.look("Machine from above")
+        shot("07_move_1000_above")
+        self.look("Under the slab")
+        for mm, status, count, worst in (
+            (180, "CLEAR", 0, ""),
+            (190, "BLOCKED", 14, "clearance"),
+            (210, "BLOCKED", 14, "contact"),
+            (215, "BLOCKED", 14, "hard"),
+        ):
+            self.go(float(mm))
+            expect(f"manual 4.3-5: status at {mm}", self.status_label.text, status)
+            if status == "BLOCKED":
+                shows(f"4.3-5 at {mm}", self.numbers_label, "up to offset 184.995 mm")
+            self.end_pose_only()
+            shows(
+                f"4.3-5 at {mm}",
+                self.end_label,
+                f"End pose alone at {mm} mm: {count} violations",
+                worst,
+            )
+            if mm == 190:
+                shows("4.3-5 at 190", self.end_label, "20.000 mm of 25 mm")
+            if mm != 210:
+                shot(f"08_move_{mm}")
+        # step 6: the mouse on the rail, in the drag view
+        self.drag_view()
+        frames(30)
+        pixel = 1000 / abs(
+            on_screen(1000).x - on_screen(0).x
+        )  # millimetres of travel per pixel
+        got = drag(self.slider.model.as_float, 150)
+        log(
+            f"mouse drag in the drag view, to 150 mm: slider at {got:.1f} mm, {self.status_label.text}; one pixel is {pixel:.1f} mm"
+        )
+        if abs(got - 150) > 1.5 * pixel + 1:
+            raise AssertionError(
+                "the drag in the drag view did not arrive where the mouse was released"
+            )
+        expect("manual 4.3-6: dragged to 150", self.status_label.text, "CLEAR")
+        expect("clear rail released", self.commit_button.enabled, True)
+        shot("17_drag_view_150")
+        got = drag(got, 230)
+        log(
+            f"mouse drag in the drag view, to 230 mm: slider at {got:.1f} mm, {ctl.describe(self.reply)}"
+        )
+        expect("manual 4.3-6: dragged to 230", self.status_label.text, "BLOCKED")
+        expect("blocked rail released", (self.commit_button.enabled, self._rows_snapshot is not None),
+               (False, True))
+        shows("4.3-6", self.numbers_label, "up to offset 184.995 mm")
+        shot("18_drag_view_230")
+        got = drag(got, 120)
+        expect("manual 4.3-6: dragged back to 120", self.status_label.text, "CLEAR")
+        expect("manual 4.3-6: a drag commits nothing", self.demo.revision, 0)
+        t = []
+        for k in range(200):
+            t0 = time.perf_counter()
+            self.slider.model.set_value(float(k * 5))
+            t1 = time.perf_counter()
+            kit.update()
+            t2 = time.perf_counter()
+            t.append((t1 - t0, t2 - t1, t2 - t0))
+        for name, sample in zip(
+            ("slider callback", "kit.update", "slider + update"), np.array(t).T * 1000
+        ):
+            p50, p95, p99 = np.percentile(sample, [50, 95, 99])
+            log(
+                f"{name} (200 steps): median {p50:.2f} ms, p95 {p95:.2f} ms, p99 {p99:.2f} ms"
+            )
+        self.look("Under the slab")
+        self.go(50.0)
+        shows("fresh endpoint", self.end_label, "End pose    CLEAR")
+        self.commit()
+        expect("manual 4.3-7: status", self.status_label.text, "ACCEPTED")
+        shows("4.3-7", self.revision_label, "revision 1", "committed offset 50.000 mm")
+        shot("09_commit_50")
+        self.replay()
+        expect("manual 4.3-8: status", self.status_label.text, "STALE")
+        shows("4.3-8", self.revision_label, "revision 1", "committed offset 50.000 mm")
+        shot("10_replay_stale")
+        self.check_plant()  # from scratch, on the reference copy; raises if it disagrees with the editor
+        shows("4.3-9", self.plant_label, "25,483 objects", "0 violations")
+
+        # ---- 4.4 a rule change (scenario 2)
+        reset()
+        self.go(180.0)
+        self.end_pose_only()
+        shows("before rule", self.end_label, "0 violations")
+        self.check_plant()
+        expect("manual 4.4-1: status", self.status_label.text, "CLEAR")
+        shows("4.4-1", self.revision_label, "revision 0")
+        self.tighten_rule()
+        expect("old what-if cleared", self.end_label.text, "")
+        expect("old check cleared", self.plant_label.text, "")
+        expect("old preview invalidated", self.commit_button.enabled, False)
+        self.commit()
+        expect("manual 4.4-2: status", self.status_label.text, "UPDATED")
+        shows("4.4-2", self.revision_label, "revision 1")
+        shows("4.4-2", self.numbers_label, "Violations in the plant now: 0")
+        self.go(180.0)
+        expect("manual 4.4-3: status", self.status_label.text, "BLOCKED")
+        shows("4.4-3", self.numbers_label, "Proven clear for 169.995 mm")
+        shows("4.4-3", self.pair_label, "40.005 mm, required 40.000 mm")
+        shot("11_rule_40mm")
+        self.end_pose_only()
+        shows("after rule", self.end_label, "14 violations")
+
+        reset()
+        self.go(180.0)
+        self.commit()
+        self.check_plant()
+        self.tighten_rule()
+        shows("new violations", self.numbers_label, "Violations in the plant now: 14")
+        expect("old list cleared", self.plant_label.text, "")
+        self.check_plant()
+        expect("updated list", len(self.rows), 14)
+        self.show_row(0)
+        self.look("Under the slab")
+        expect("keep the current check on camera change", len(self.rows), 14)
+        expect("selection cleared", self.pair_label.text, "")
+        reset()
+        expect("reset list", self.rows, [])
+        self.go(170.0)
+        self.commit()
+        self.tighten_rule()
+        self.go(0.0)
+        expect("sampled return", self.status_label.text, "REVIEW")
+        expect("no false proof", "Proven clear" in self.numbers_label.text, False)
+        expect("no orange stop", self.reply.stop_mm, None)
+
+        # ---- 4.5 the precision instrument (scenario 2)
+        self.open("instrument")
+        self.go(900.0)
+        self.end_pose_only()
+        expect("manual 4.5-2: status", self.status_label.text, "BLOCKED")
+        shows("4.5-2", self.numbers_label, "Proven clear for 199.995 mm")
+        shows("4.5-2", self.pair_label, "1000.005 mm, required 1000.000 mm")
+        shows(
+            "4.5-2",
+            self.end_label,
+            "End pose alone at 900 mm: 1 violations",
+            "clearance",
+            "300.000 mm of 1000 mm",
+        )
+        shot("12_instrument")
+        self.go(199.0)
+        expect("manual 4.5-3: status", self.status_label.text, "CLEAR")
+
+        # ---- 4.6 a move the engine cannot certify
+        self.open("review")
+        self.go(0.4)
+        expect("manual 4.6-2: status", self.status_label.text, "CLEAR")
+        self.go(0.5)
+        expect("sampled boundary", self.status_label.text, "REVIEW")
+        expect("no proof for samples", "Proven clear" in self.numbers_label.text, False)
+        self.go(200.0)
+        self.commit()
+        expect("manual 4.6-3: status", self.status_label.text, "REVIEW")
+        shows("4.6-3", self.revision_label, "revision 0")
+        shot("13_review")
+
+        # ---- beyond the manual: the rail in the other views and the other scenarios
+        self.open("move")
+        self.look("Machine from above")
+        frames(30)
+        got = drag(0, 600)
+        log(
+            f"mouse drag on the rail, 0 -> 600 mm: slider at {got:.1f} mm, {ctl.describe(self.reply)}"
+        )
+        if abs(got - 600) > 20:
+            raise AssertionError("the drag did not arrive where the mouse was released")
+        expect(
+            "after dragging to 600",
+            (self.reply.status, round(self.reply.stop_mm, 3)),
+            ("BLOCKED", 184.995),
+        )
+        shot("14_drag_600")
+        got = drag(got, 100)
+        log(
+            f"mouse drag on the rail, back to 100 mm: slider at {got:.1f} mm, {ctl.describe(self.reply)}"
+        )
+        if abs(got - 100) > 20:
+            raise AssertionError(
+                "the drag back did not arrive where the mouse was released"
+            )
+        expect("after dragging back to 100", self.reply.status, "CLEAR")
+        shot("15_drag_100")
+        self.look("Under the slab")
+        frames(30)
+        got = drag(got, 400)
+        log(
+            f"mouse drag from under the slab, to 400 mm: slider at {got:.1f} mm, {self.reply.status}"
+        )
+        if abs(got - 400) > 20:
+            raise AssertionError(
+                "the drag in the second view did not arrive where the mouse was released"
+            )
+        shot("16_drag_under_slab")
+        for name in ("instrument", "review"):
+            self.open(name)
+            self.drag_view()
+            frames(30)
+            aim = 0.5 * self.slider.max
+            pixel = 1000 / abs(on_screen(1000).x - on_screen(0).x)
+            got = drag(0, aim)
+            log(
+                f"{name}: mouse drag in the drag view, to {aim:.0f} mm: slider at {got:.1f} mm, {self.reply.status}; "
+                f"one pixel is {pixel:.1f} mm"
+            )
+            if abs(got - aim) > 1.5 * pixel + 1:
+                raise AssertionError(
+                    f"{name}: the drag did not arrive where the mouse was released"
+                )
+            shot(f"19_drag_view_{name}")
+        # Kit writes screenshots asynchronously. Keep pumping frames until the
+        # final PNG is complete. The parent still decodes every file on exit.
+        from check_gui import SHOTS
+
+        deadline = time.monotonic() + 15
+        for name in SHOTS:
+            for suffix in (".png", "_viewport.png"):
+                path = os.path.join(out, name + suffix)
+                while True:
+                    try:
+                        with open(path, "rb") as png:
+                            png.seek(-8, os.SEEK_END)
+                            if png.read(4) == b"IEND":
+                                break
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Incomplete screenshot: {path}")
+                    kit.update()
+        log("SELFTEST STEPS OK")
+
+    def check_viewport_fit(self):
+        """Validate the latest rendered frame after the layout has settled (tests only)."""
+        frame = self.viewport_window.frame
+        dpi = ui.Workspace.get_dpi_scale()
+        scale = args.render_scale
+        # Kit truncates logical dimensions before applying DPI, then applies render scale.
+        logical = int(frame.computed_width), int(frame.computed_height)
+        pixels = tuple(int(d * dpi) for d in logical)
+        expected = tuple(int(d * scale) for d in pixels)
+        rendered = self.viewport.frame_info.get("resolution")
+        if (
+            min(expected) <= 1
+            or rendered != expected
+            or self.viewport.resolution != expected
+        ):
+            raise AssertionError(
+                f"viewport {expected}, requested {self.viewport.resolution}, rendered {rendered}"
+            )
+        return rendered
+
+
+def create_app():
+    # Render one primitive first. An empty stage doesn't trigger every part
+    # of the renderer's lazy initialization. Never add it to a collision scene.
+    stage = omni.usd.get_context().get_stage()
+    warm = UsdGeom.Cube.Define(stage, "/FabclashStartup")
+    warm.CreateSizeAttr(0.001)
+    try:
+        for _ in range(20):
+            kit.update()
+    finally:
+        stage.RemovePrim(warm.GetPath())
+    log("initial viewport ready")
+    app = App()
+    for _ in range(10):
+        kit.update()
+    app.dock()
+    for _ in range(10):
+        kit.update()
+    widget = app.viewport_window.viewport_widget
+    widget.expand_viewport = False
+    widget.resolution_uses_dpi = True
+    app.viewport.resolution_scale = args.render_scale
+    widget.fill_frame = True
+    log("fit viewport", app.viewport.resolution, "render scale", args.render_scale)
+    return app
+
+
+def main():
+    app = create_app()
+    try:
+        if args.selftest:
+            try:
+                app.selftest(os.path.abspath(args.selftest))
+            except Exception:
+                import traceback
+
+                traceback.print_exc()
+                log("SELFTEST FAILED")
+            return
+        log("ready")
+        while kit.is_running():
+            kit.update()
+    finally:
+        app.inputs.keys.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # kit.close() ends the process at once, so the traceback has to be printed first.
+        import traceback
+
+        traceback.print_exc()
+        log("FAILED")
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        kit.close()

@@ -1,0 +1,507 @@
+"""Draws one controller.Scenario in the USD stage of a running Kit application.
+
+Display only.  Nothing in this file is read back into the engine: poses come in as the
+controller's float64 matrices and are written out, never the other way round.
+
+How the plant is drawn
+    * Every asset is one UsdGeom.Mesh.  The 25,000 static objects are instances of those
+      meshes in a single PointInstancer, which keeps the stage small and the frame rate
+      high.
+    * A PointInstancer is less precise than the engine.  Positions are single precision.
+      Orientations are worse: the only orientation attribute this renderer reads is the
+      half-precision ``orientations``.  It ignores the single-precision ``orientationsf``
+      (with that one alone every rotated object was drawn unrotated), and half precision
+      draws a 4 m machine up to 3 mm away from where it stands.  So no orientation is
+      encoded in that attribute: every distinct rotation of an asset becomes a prototype of its own,
+      with the rotation applied to the vertices in double precision.  That costs about
+      2,200 extra prototypes on the large plant and leaves ``display_error_mm``, the
+      worst displacement of any drawn point, at a few micrometres.  The display is still
+      never used as input.
+    * The objects the slider moves are taken out of the instancer (``invisibleIds``) and
+      drawn as ordinary prims with a double-precision transform, up to three times:
+      where they are committed, at the requested target, and where the path was stopped.
+    * A pair picked from a report is drawn in translucent blue and gold. Its
+      measured intersection is an independent red mesh, never an input asset.
+    * Hiding storeys is a display filter.  The engine always checks the whole plant.
+
+Conventions: the stage is Z-up in metres, like the engine.  The engine's matrices have
+the translation in the last column; Gf.Matrix4d uses row vectors, so every matrix is
+transposed on the way out (``_gf``).
+"""
+from __future__ import annotations
+
+import numpy as np
+import omni.ui as ui
+import omni.ui.scene as sc
+from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
+
+from fabclash import fab, shapes
+
+# One colour per object class, in the order of fab.CLASS_NAMES.
+CLASS_COLOR = {
+    "structure": (0.62, 0.63, 0.64), "tool": (0.25, 0.47, 0.75), "precision": (0.90, 0.55, 0.10),
+    "utility": (0.30, 0.60, 0.45), "power": (0.80, 0.70, 0.20), "pipe": (0.55, 0.42, 0.72),
+    "support": (0.45, 0.45, 0.48), "amhs": (0.20, 0.65, 0.70), "access": (0.55, 0.85, 0.60),
+    "mover": (0.80, 0.35, 0.35), "misc": (0.70, 0.60, 0.50),
+}
+ROLE_COLOR = {
+    "committed": (0.92, 0.92, 0.95),  # where the subject stands
+    "clear": (0.20, 0.80, 0.30),  # requested target, path proven clear
+    "blocked": (0.80, 0.22, 0.22),  # requested target that was refused
+    "endpoint": (0.20, 0.66, 0.90),  # endpoint clear but path blocked
+    "review": (0.65, 0.35, 0.85),  # requested target, no proof
+    "stop": (0.98, 0.60, 0.10),  # the last pose with a proof, where the path was stopped
+    "pair_a": (0.07, 0.45, 1.00),
+    "pair_b": (1.00, 0.73, 0.06),
+    "intersection": (1.00, 0.015, 0.025),
+    "alternative": (0.08, 0.80, 0.60),
+}
+GHOST_LOOKS = ("clear", "blocked", "review", "stop", "endpoint", "pair_a", "pair_b")
+# Keep-out volumes (work areas, escape routes) are rules, not things: hidden unless asked for.
+VOLUME_CLASS = fab.CLASS_NAMES.index("access")
+
+
+def _gf(pose: np.ndarray) -> Gf.Matrix4d:
+    return Gf.Matrix4d(pose.T.tolist())
+
+
+class PlantView:
+    """The USD side: prototypes, the instancer and the few individually drawn objects."""
+
+    def __init__(self, stage):
+        self.stage = stage
+        self.model = None
+        self._instancer = None
+        self._subject = set()  # ids drawn individually instead of by the instancer
+        self._pair = set()  # the same, for the highlighted pair
+        self._alternative = {}  # id -> low z at its alternative pose
+        self._only = False  # intersection without context
+        self._cut = None  # hide everything whose lowest point is at or above this height
+        self._volumes = False
+        self._hidden = set()  # ids the instancer does not draw at the moment
+        self._isolated = False  # True: draw the highlighted pair and nothing else
+        self._low_z = None
+        self._ops = {}  # (group, id) -> transform op of an individually drawn prim
+        self._looks = {}
+        self.display_error_mm = 0.0  # worst displacement of a drawn point of the static plant
+        self.prototypes = 0
+
+    # -- building
+    def load(self, scenario) -> None:
+        """Throw the old stage content away and draw the scenario from scratch."""
+        stage, m = self.stage, scenario.model
+        if stage.GetPrimAtPath("/World"):
+            stage.RemovePrim("/World")
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.Xform.Define(stage, "/World")
+        members = {i for root in scenario.subject for i in scenario.editor.assembly_members(root)}
+        self.model, self._ops, self._subject, self._pair, self._cut = m, {}, members, set(), None
+        self._alternative.clear()
+        self._only = False
+        self._looks.clear()
+        self._isolated = False
+        boxes = np.array([m.world_box(i) for i in range(len(m))], dtype=float)  # (objects, 2, 3)
+        self._box_lo, self._box_hi = boxes[:, 0], boxes[:, 1]
+        self._low_z = self._box_lo[:, 2]
+        self._materials = {name: self._material(name, rgb) for name, rgb in {**CLASS_COLOR, **ROLE_COLOR}.items()}
+
+        self._instancer = UsdGeom.PointInstancer.Define(stage, "/World/Plant")
+        poses = np.stack(m.xf)
+        n = len(m)
+        rotation = poses[:, :3, :3]
+        turned = np.abs(rotation - np.eye(3)).max(axis=(1, 2)) > 1e-12
+        prototype = {}  # (asset, rotation or None) -> index in the instancer
+        targets = []
+        proto_index = np.empty(n, dtype=np.int32)
+        rounding = 0.0  # worst vertex displacement from storing vertices in single precision
+        for i in range(n):
+            key = (m.mesh[i], rotation[i].tobytes() if turned[i] else None)
+            if key not in prototype:
+                prototype[key] = len(prototype)
+                mesh, off = self._mesh(f"/World/Plant/Assets/A{len(prototype) - 1}", m.mesh_names[m.mesh[i]],
+                                       fab.CLASS_NAMES[m.cls[i]], rotation[i] if turned[i] else None)
+                rounding = max(rounding, off)
+                targets.append(mesh.GetPath())
+            proto_index[i] = prototype[key]
+        positions = np.ascontiguousarray(poses[:, :3, 3], dtype=np.float32)
+        self._instancer.GetPrototypesRel().SetTargets(targets)
+        self._instancer.CreateProtoIndicesAttr(Vt.IntArray.FromNumpy(proto_index))
+        self._instancer.CreateIdsAttr(Vt.Int64Array.FromNumpy(np.arange(n, dtype=np.int64)))
+        self._instancer.CreatePositionsAttr(Vt.Vec3fArray.FromNumpy(positions))
+        # Kit 6.2 Fabric can try to read a missing orientation or scale array
+        # as an invalid data source. Identity factors keep the baked rotation.
+        self._instancer.CreateOrientationsAttr(Vt.QuathArray([Gf.Quath(1)] * n))
+        self._instancer.CreateScalesAttr(Vt.Vec3fArray([Gf.Vec3f(1)] * n))
+        self.prototypes = len(prototype)
+        self.display_error_mm = float(np.linalg.norm(positions.astype(float) - poses[:, :3, 3], axis=1).max() + rounding) * 1000.0
+
+        for group, look in (("committed", "committed"), ("target", "clear"), ("stop", "stop")):
+            UsdGeom.Xform.Define(stage, f"/World/{group}")
+            for i in self._subject:
+                self._single(group, i, look)
+            self.set_look(group, look if group == "committed" else None)
+        self._apply_visibility()
+
+    def _material(self, name: str, rgb) -> UsdShade.Material:
+        material = UsdShade.Material.Define(self.stage, f"/World/Looks/{name}")
+        shader = UsdShade.Shader.Define(self.stage, f"/World/Looks/{name}/Shader")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.6)
+        if name in GHOST_LOOKS:
+            # Copies of the subject overlap each other, and one object of a pair can be inside
+            # the other; see-through keeps all of them readable.
+            opacity = 0.18 if name == "pair_a" else 0.30 if name == "pair_b" else 0.55
+            shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(opacity)
+        elif name == "intersection":
+            # Bring out the overlap even inside the surrounding ghost meshes.
+            shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.35, 0.005, 0.005))
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        return material
+
+    def _mesh(self, path: str, asset: str, look: str, rotation=None):
+        """Define one mesh; returns it and the worst rounding of its vertices, in metres."""
+        vertices, triangles = self.model.geometry[asset]
+        if rotation is not None:
+            vertices = vertices @ rotation.T
+        return self._triangles(path, vertices, triangles, look)
+
+    def _triangles(self, path, vertices, triangles, look):
+        stored = vertices.astype(np.float32)
+        mesh = UsdGeom.Mesh.Define(self.stage, path)
+        mesh.CreateSubdivisionSchemeAttr("none")  # the triangles as they are, no smoothing
+        mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(stored))
+        mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(triangles.astype(np.int32).ravel()))
+        mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(triangles), 3, dtype=np.int32)))
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(self._materials[look])
+        return mesh, float(np.linalg.norm(stored.astype(float) - vertices, axis=1).max())
+
+    def _single(self, group: str, i: int, look: str, pose=None) -> None:
+        m = self.model
+        mesh, _ = self._mesh(f"/World/{group}/o{i}", m.mesh_names[m.mesh[i]], look)
+        self._ops[group, i] = mesh.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
+        self._ops[group, i].Set(_gf(m.xf[i] if pose is None else pose))
+
+    # -- updating
+    def set_poses(self, group: str, poses: dict) -> None:
+        for i, pose in poses.items():
+            self._ops[group, i].Set(_gf(pose))
+
+    def set_look(self, group: str, look: str | None) -> None:
+        """Colour of one of the subject's copies ('target' or 'stop'), or None to hide it."""
+        if group in self._looks and self._looks[group] == look:
+            return
+        root = self.stage.GetPrimAtPath(f"/World/{group}")
+        if not root:
+            return
+        UsdGeom.Imageable(root).CreateVisibilityAttr().Set("invisible" if look is None else "inherited")
+        if look is not None:
+            for prim in root.GetChildren():
+                UsdShade.MaterialBindingAPI(prim).Bind(self._materials[look])
+        self._looks[group] = look
+
+    def _remove_group(self, group):
+        path = f"/World/{group}"
+        self._ops = {k: v for k, v in self._ops.items() if k[0] != group}
+        if self.stage.GetPrimAtPath(path):
+            self.stage.RemovePrim(path)
+
+    def _reset_selection(self):
+        self._remove_group("Inspection")
+        self._remove_group("pair")
+        self._pair.clear()
+        self._only = False
+
+    def clear_inspection(self):
+        """Remove the selected geometry. Keep the caller's isolation and floor settings."""
+        self._reset_selection()
+        self._apply_visibility()
+
+    def highlight(self, poses: dict | None = None) -> None:
+        """Highlight an ordered pair without displaying an intersection."""
+        if not poses:
+            self.clear_inspection()
+            return
+        a, b = poses
+        self.inspection(poses, dict(a=a, b=b), show=False)
+
+    def inspection(self, poses, row, *, only=False, show=True):
+        """Draw A and B using report order. Only an actual solved mesh can be red."""
+        self._reset_selection()
+        try:
+            a, b = row["a"], row["b"]
+            self._pair = {a, b}
+            data = row.get("intersection_mesh")
+            if show and data and row.get("complete") and (row.get("overlap_m3") or 0.) > 0:
+                self._intersection(data)
+                self._only = bool(only)
+            if not self._only:
+                UsdGeom.Xform.Define(self.stage, "/World/pair")
+                for i, look in ((a, "pair_a"), (b, "pair_b")):
+                    self._single("pair", i, look, poses[i])
+                    if self.model.cls[i] == VOLUME_CLASS:
+                        self._outline(i)
+        except Exception:
+            self.clear_inspection()
+            raise
+        self._apply_visibility()
+
+    def _intersection(self, data):
+        world = np.asarray(data["vertices_m"], dtype=np.float64)
+        faces = np.asarray(data["triangles"])
+        if (world.ndim != 2 or world.shape[1] != 3 or not len(world) or not np.isfinite(world).all()
+                or faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
+                or faces.dtype.kind not in "iu" or faces.min() < 0 or faces.max() >= len(world)):
+            raise ValueError("Invalid intersection mesh")
+        # FP32 USD points lose detail far from the origin. Rebase the world
+        # vertices locally, restoring the offset once with a double transform.
+        origin = (world.min(0) + world.max(0)) / 2
+        UsdGeom.Xform.Define(self.stage, "/World/Inspection")
+        mesh, _ = self._triangles("/World/Inspection/Intersection", world - origin, faces, "intersection")
+        mesh.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*map(float, origin)))
+
+    def _outline(self, i):
+        """Mark a keep-out zone with its actual crease edges, without face diagonals."""
+        v, t = self.model.meshes[self.model.mesh[i]].geometry()
+        xyz = v[t]
+        normals = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
+        edges = {}
+        for face, normal in zip(t, normals):
+            for a, b in zip(face, np.roll(face, -1)):
+                key = min(a, b), max(a, b)
+                edges.setdefault(key, []).append(normal)
+        lines = [edge for edge, n in edges.items() if len(n) != 2 or n[0] @ n[1] < 0.999]
+        if lines:
+            # A single display mesh avoids Kit's unsupported ribbon curve
+            # fallback. Its edge thickness is purely a drawing convention.
+            verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], .0075, seg=6)
+                                        for a, b in lines)
+            self._triangles(f"/World/pair/o{i}/Outline", verts, faces, "access")
+
+    def alternative(self, poses_or_None):
+        """Substitute the moved instances without editing their original prototypes."""
+        self._remove_group("alternative")
+        self._alternative.clear()
+        if poses_or_None:
+            UsdGeom.Xform.Define(self.stage, "/World/alternative")
+            for i, pose in poses_or_None.items():
+                self._single("alternative", i, "alternative", pose)
+                v, _ = self.model.geometry[self.model.mesh_names[self.model.mesh[i]]]
+                self._alternative[i] = float((v @ pose[2, :3]).min() + pose[2, 3])
+        self._apply_visibility()
+
+    def isolate(self, on: bool) -> None:
+        """Draw only the highlighted pair, so that it can be seen whatever stands around it."""
+        self._isolated = on
+        self._apply_visibility()
+
+    def cut_above(self, z: float | None) -> None:
+        """Stop drawing whatever lies entirely above ``z`` so that a storey can be seen from above."""
+        self._cut = z
+        self._apply_visibility()
+
+    def blockers(self, eye, target) -> int:
+        """How many drawn objects stand between two points.
+
+        Judged on world boxes, so it can only count too many.  Used to choose a camera
+        position that is not inside a wall or behind a column.
+        """
+        eye, target = np.asarray(eye, dtype=float), np.asarray(target, dtype=float)
+        step = target - eye
+        step[step == 0.0] = 1e-12
+        a, b = (self._box_lo - eye) / step, (self._box_hi - eye) / step
+        enter, leave = np.minimum(a, b).max(axis=1), np.maximum(a, b).min(axis=1)
+        hit = (enter <= leave) & (leave >= 0.0) & (enter <= 1.0)
+        hit[list(self._hidden)] = False
+        return int(hit.sum())
+
+    def show_volumes(self, on: bool) -> None:
+        self._volumes = on
+        self._apply_visibility()
+
+    def _apply_visibility(self) -> None:
+        m = self.model
+        off = self._subject | self._pair | set(self._alternative)
+        if self._cut is not None:
+            off.update(np.flatnonzero(self._low_z >= self._cut).tolist())
+        if not self._volumes:
+            off.update(i for i, c in enumerate(m.cls) if c == VOLUME_CLASS)
+        self._hidden = off
+        self._instancer.CreateInvisibleIdsAttr(Vt.Int64Array(sorted(off)))
+        rest = "invisible" if self._isolated or self._only else "inherited"
+        self._instancer.CreateVisibilityAttr().Set(rest)
+        # Keep the target/stop root look intact while hiding its children, so
+        # restoring context never makes an unrequested ghost visible.
+        for (group, i), op in self._ops.items():
+            if group == "pair":
+                continue
+            hide = (self._isolated or self._only or i in self._pair
+                    or (m.cls[i] == VOLUME_CLASS and not self._volumes))
+            if group == "alternative":
+                hide |= self._cut is not None and self._alternative[i] >= self._cut
+            else:
+                hide |= i in self._alternative
+            prim = op.GetAttr().GetPrim()
+            UsdGeom.Imageable(prim).CreateVisibilityAttr().Set("invisible" if hide else "inherited")
+
+
+class Overlay:
+    """What is drawn over the viewport: the measured gap, and the rail the subject is dragged along.
+
+    The rail is the only thing in the demo that takes mouse input in the 3D view.  It is
+    a straight line along the slider's axis.  A drag reports how far the mouse moved
+    along that line, in metres, computed from the mouse ray and the rail's own
+    double-precision end points.  No pose is read from the stage, and the caller turns
+    the distance into the same "offset in millimetres" the slider sends.
+    """
+
+    RAIL = (0.25, 0.80, 1.00)
+
+    def __init__(self, viewport_window):
+        self._window = viewport_window
+        with viewport_window.get_frame("fabclash.overlay"):
+            self._view = sc.SceneView()
+            with self._view.scene:
+                self._root = sc.Transform()  # the measured gap; rebuilt with every reply
+                self._rail = sc.Transform()  # the rail; built once per scenario
+        viewport_window.viewport_api.add_scene_view(self._view)
+        self._origin = self._axis = self._handle = self._label = None
+        self._grab = 0.0
+        self._rail_id = None
+        self.dragging = False
+
+    # -- the drag rail
+    def rail(self, origin, axis, length: float, on_drag, on_release=None) -> None:
+        """Draw a rail from ``origin`` along ``axis`` (unit vector), ``length`` metres long.
+
+        ``on_drag(None)`` is called when the mouse takes hold of the rail and
+        ``on_drag(metres)`` on every mouse move, with the signed distance along the
+        axis since it took hold. The final coordinate is processed before
+        on_release(). Gestures from an earlier rail must never reach that callback.
+        """
+        self.remove_rail()
+        rail_id = self._rail_id = object()
+        self._rail.visible = True
+        self._origin, self._axis = np.asarray(origin, dtype=float), np.asarray(axis, dtype=float)
+        colour = ui.color(*self.RAIL)
+        start, end = self._origin, self._origin + self._axis * length
+
+        def along(shape):
+            # The point of the rail closest to the mouse ray, as a distance from its start.
+            payload = shape.gesture_payload
+            if payload is None or payload.item_closest_point is None:
+                return None
+            point = np.array(list(payload.item_closest_point)[:3], dtype=float)
+            if point.shape != (3,) or not np.isfinite(point).all():
+                return None
+            return float((point - self._origin) @ self._axis)
+
+        def began(shape):
+            if rail_id is not self._rail_id or not self._rail.visible:
+                return
+            position = along(shape)
+            if position is None:
+                return
+            self._grab, self.dragging = position, True
+            on_drag(None)
+
+        def changed(shape):
+            if rail_id is self._rail_id and self.dragging:
+                position = along(shape)
+                if position is not None:
+                    on_drag(position - self._grab)
+
+        def ended(shape):
+            if rail_id is not self._rail_id or not self.dragging:
+                return
+            changed(shape)
+            if rail_id is not self._rail_id or not self.dragging:
+                return
+            self.dragging = False
+            if on_release is not None:
+                on_release()
+
+        with self._rail:
+            sc.Line(start.tolist(), end.tolist(), color=colour, thickness=4, intersection_thickness=24,
+                    gesture=sc.DragGesture(on_began_fn=began, on_changed_fn=changed, on_ended_fn=ended))
+            sc.Points([start.tolist(), end.tolist()], colors=[colour, colour], sizes=[8, 8])
+            self._handle = sc.Transform(transform=sc.Matrix44.get_translation_matrix(*start.tolist()))
+            with self._handle:
+                sc.Points([[0, 0, 0]], colors=[ui.color(1.0, 1.0, 1.0)], sizes=[20])
+                sc.Points([[0, 0, 0]], colors=[colour], sizes=[14])
+                with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
+                    with sc.Transform(transform=sc.Matrix44.get_translation_matrix(0, 30, 0)):
+                        self._label = sc.Label("", color=colour, size=20, alignment=ui.Alignment.CENTER)
+
+    def handle(self, distance: float, text: str) -> None:
+        """Move the rail's handle to ``distance`` metres from the start of the rail."""
+        if self._handle is not None:
+            at = self._origin + self._axis * distance
+            self._handle.transform = sc.Matrix44.get_translation_matrix(*at.tolist())
+            self._label.text = text
+
+    def handle_position(self, distance: float) -> np.ndarray:
+        """World position of a point on the rail (for tests that aim the mouse at it)."""
+        return self._origin + self._axis * distance
+
+    def cancel_drag(self) -> None:
+        self.dragging = False
+
+    def rail_visible(self, visible: bool) -> None:
+        if not visible:
+            self.cancel_drag()
+        self._rail.visible = bool(visible)
+
+    def remove_rail(self) -> None:
+        self.cancel_drag()
+        self._rail_id = None
+        self._rail.clear()
+        self._handle = self._label = None
+
+    # -- the measured gap
+
+    def clear(self) -> None:
+        self._root.clear()
+
+    def marker(self, point, text: str) -> None:
+        """Place the dot at the reported point and draw a screen-sized leader."""
+        self.clear()
+        if point is None:
+            return
+        p = np.asarray(point, dtype=float)
+        if p.shape != (3,) or not np.isfinite(p).all():
+            return
+        white = ui.color(1., 1., 1.)
+        dark = ui.color(0.02, 0.04, 0.08)
+        with self._root:
+            with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*p.tolist())):
+                with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
+                    for colour, width in ((dark, 4), (white, 2)):
+                        sc.Line([0, 0, 0], [26, 32, 0], color=colour, thickness=width)
+                        sc.Line([26, 32, 0], [56, 32, 0], color=colour, thickness=width)
+                    sc.Points([[0, 0, 0]], colors=[dark], sizes=[15])
+                    sc.Points([[0, 0, 0]], colors=[white], sizes=[10])
+                    for offset, colour in ((1, dark), (0, white)):
+                        with sc.Transform(transform=sc.Matrix44.get_translation_matrix(50 + offset, 48 - offset, 0)):
+                            sc.Label(text, color=colour, size=18, alignment=ui.Alignment.CENTER)
+
+    def measure(self, point_a, point_b, text: str, rgb=(1.0, 0.85, 0.1)) -> None:
+        """A line between two world points with a label at its middle."""
+        colour = ui.color(*rgb)
+        a, b = [float(x) for x in point_a], [float(x) for x in point_b]
+        mid = [(x + y) / 2 for x, y in zip(a, b)]
+        self._root.clear()
+        with self._root:
+            sc.Line(a, b, color=colour, thickness=3)
+            sc.Points([a, b], colors=[colour, colour], sizes=[10, 10])
+            with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*mid)):
+                with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
+                    with sc.Transform(transform=sc.Matrix44.get_translation_matrix(0, 28, 0)):
+                        sc.Label(text, color=colour, size=22, alignment=ui.Alignment.CENTER)
+
+    def destroy(self) -> None:
+        self.remove_rail()
+        self._window.viewport_api.remove_scene_view(self._view)
+        self._view.destroy()
