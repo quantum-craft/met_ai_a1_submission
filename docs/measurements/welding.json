@@ -1,0 +1,236 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "hardware_threads": 32,
+    "gpu": null,
+    "os": "Windows 11",
+    "python": "3.12.13",
+    "date": "2026-12-23"
+  },
+  "cases": [
+    {
+      "n": 60,
+      "layout": "soup_scaled",
+      "input_vertices": 21600,
+      "triangles": 7200,
+      "welded_vertices": 3721,
+      "build_ms": [
+        2.3527,
+        2.3222,
+        2.3143,
+        2.2439,
+        2.2644
+      ],
+      "query_us": [
+        2.879,
+        2.731,
+        2.56,
+        2.75,
+        2.686
+      ],
+      "median_build_ms": 2.3143,
+      "median_query_us": 2.731,
+      "gap_m": 1.0,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 60,
+      "layout": "soup_grid",
+      "input_vertices": 21600,
+      "triangles": 7200,
+      "welded_vertices": 3721,
+      "build_ms": [
+        2.2598,
+        2.1327,
+        2.1515,
+        2.1725,
+        2.1032
+      ],
+      "query_us": [
+        2.506,
+        2.504,
+        2.752,
+        5.034,
+        2.669
+      ],
+      "median_build_ms": 2.1515,
+      "median_query_us": 2.669,
+      "gap_m": 1.0,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 60,
+      "layout": "indexed_f64",
+      "input_vertices": 3721,
+      "triangles": 7200,
+      "welded_vertices": 3721,
+      "build_ms": [
+        1.9175,
+        1.9811,
+        1.9452,
+        1.9994,
+        1.8844
+      ],
+      "query_us": [
+        2.744,
+        2.855,
+        2.805,
+        2.681,
+        2.687
+      ],
+      "median_build_ms": 1.9452,
+      "median_query_us": 2.744,
+      "gap_m": 1.0029656725823335,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 60,
+      "layout": "indexed_f32_f64",
+      "input_vertices": 3721,
+      "triangles": 7200,
+      "welded_vertices": 3721,
+      "build_ms": [
+        1.9284,
+        1.915,
+        1.9925,
+        1.9557,
+        2.0053
+      ],
+      "query_us": [
+        2.685,
+        2.815,
+        2.77,
+        2.701,
+        2.973
+      ],
+      "median_build_ms": 1.9557,
+      "median_query_us": 2.77,
+      "gap_m": 1.0029656722519897,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 120,
+      "layout": "soup_scaled",
+      "input_vertices": 86400,
+      "triangles": 28800,
+      "welded_vertices": 14641,
+      "build_ms": [
+        9.5056,
+        9.8088,
+        9.8454,
+        9.6189,
+        9.6962
+      ],
+      "query_us": [
+        2.694,
+        2.601,
+        2.609,
+        2.615,
+        2.628
+      ],
+      "median_build_ms": 9.6962,
+      "median_query_us": 2.615,
+      "gap_m": 1.0,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 120,
+      "layout": "soup_grid",
+      "input_vertices": 86400,
+      "triangles": 28800,
+      "welded_vertices": 14641,
+      "build_ms": [
+        11.1909,
+        10.1272,
+        10.078,
+        10.3997,
+        10.721
+      ],
+      "query_us": [
+        2.598,
+        2.584,
+        2.568,
+        2.615,
+        2.671
+      ],
+      "median_build_ms": 10.3997,
+      "median_query_us": 2.598,
+      "gap_m": 1.0,
+      "triangle_ids": [
+        0,
+        0
+      ]
+    },
+    {
+      "n": 120,
+      "layout": "indexed_f64",
+      "input_vertices": 14641,
+      "triangles": 28800,
+      "welded_vertices": 14641,
+      "build_ms": [
+        8.5642,
+        8.9355,
+        10.1034,
+        8.4179,
+        8.5125
+      ],
+      "query_us": [
+        2.766,
+        2.776,
+        3.74,
+        2.747,
+        2.801
+      ],
+      "median_build_ms": 8.5642,
+      "median_query_us": 2.776,
+      "gap_m": 0.9974834873824643,
+      "triangle_ids": [
+        241,
+        0
+      ]
+    },
+    {
+      "n": 120,
+      "layout": "indexed_f32_f64",
+      "input_vertices": 14641,
+      "triangles": 28800,
+      "welded_vertices": 14641,
+      "build_ms": [
+        8.2587,
+        9.1483,
+        8.6928,
+        8.4294,
+        9.234
+      ],
+      "query_us": [
+        2.88,
+        2.77,
+        2.957,
+        2.739,
+        2.808
+      ],
+      "median_build_ms": 8.6928,
+      "median_query_us": 2.808,
+      "gap_m": 0.9974834875514801,
+      "triangle_ids": [
+        241,
+        0
+      ]
+    }
+  ]
+}
