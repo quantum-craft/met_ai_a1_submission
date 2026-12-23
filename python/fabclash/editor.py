@@ -31,9 +31,10 @@ All poses are absolute 4x4 world transforms in metres.
 from __future__ import annotations
 
 from fractions import Fraction
+from itertools import count
 from operator import index
 from threading import RLock
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, NamedTuple
 
 import numpy as np
 
@@ -42,6 +43,7 @@ from ._fabclash import Options, Policy, Scene, screw_pose
 # Status codes as the native scene reports them (see fabclash.STATUS_NAMES).
 _CLEARANCE = 1
 _UNKNOWN = 5
+_EPOCHS = count(1)
 
 # Findings of Mesh.diagnose() that disqualify an asset as a solid.
 _SOLID_DEFECTS = ("degenerate", "nonmanifold_edges", "misoriented_edges", "self_crossings", "self_contacts")
@@ -81,6 +83,16 @@ def _flat_limit(scene: Scene, body: int, xf: np.ndarray, lower: bool) -> Fractio
     return Fraction(float(z)) + Fraction(float(xf[2, 3]))
 
 
+class MeasurementInputs(NamedTuple):
+    """One committed version. The scene and options are detached from the editor."""
+
+    scene: Scene
+    options: Options
+    supports: tuple[tuple[int, int], ...]
+    epoch: int
+    revision: int
+
+
 class Editor:
     """Create a private revision 0 from a populated Scene.
 
@@ -102,6 +114,7 @@ class Editor:
     def __init__(self, scene: Scene, options: Options | None = None, *,
                  supports: Iterable[tuple[int, int]] = (), strict_assets: bool = True):
         self._lock = RLock()
+        self._epoch = next(_EPOCHS)
         self._revision = 0
         self._opts = Options() if options is None else options.copy()
         # Edits need the full, fresh answer: no cached verdicts, no stopping at the first hit.
@@ -127,6 +140,7 @@ class Editor:
             self._groups.setdefault(root, []).append(i)
 
         self._supports = tuple((index(a), index(b)) for a, b in supports)
+        self._support_policies: dict[tuple[int, int], Policy | None] = {}
         for a, b in self._supports:
             if a not in self._root or b not in self._root or self._root[a] == self._root[b]:
                 raise ValueError("support needs two different live assemblies")
@@ -136,6 +150,7 @@ class Editor:
             if _flat_limit(s, a, s.transform(a), True) < _flat_limit(s, b, s.transform(b), False):
                 raise ValueError("initial support plane is penetrated")
             # Private exemption only. _support_ok rechecks each motion before use.
+            self._support_policies[a, b] = s.pair_policy(a, b)
             s.set_pair_policy(a, b, Policy.IGNORE)
         s.check_all(self._opts)
         # Two native scenes share immutable meshes. The spare is either up
@@ -145,6 +160,11 @@ class Editor:
         self._pending: tuple[np.ndarray, np.ndarray] | None = None
 
     # ------------------------------------------------------------------ reading
+    @property
+    def epoch(self) -> int:
+        """Process-local identity, distinct even for two editors at revision zero."""
+        return self._epoch
+
     @property
     def revision(self) -> int:
         """Number of accepted commits and rule changes so far."""
@@ -165,6 +185,24 @@ class Editor:
         """Root id of the assembly an object belongs to (its own id if it stands alone)."""
         return self._root[index(body)]
 
+    def measurement_inputs(self) -> MeasurementInputs:
+        """Capture public rules, poses and version together, once per committed state.
+
+        The private support exclusion is for moving objects only. Restore the
+        public policy for measurement, preserving even the distinction between
+        an explicit override and a class default. Like any newly configured
+        Scene, the copy needs a scan before consulting its cached clash list.
+        A single-pair measurement only needs the poses and rules.
+        """
+        with self._lock:
+            scene = self._scene.fork()
+            for (a, b), policy in self._support_policies.items():
+                if policy is None:
+                    scene.clear_pair_policy(a, b)
+                else:
+                    scene.set_pair_policy(a, b, policy)
+            return MeasurementInputs(scene, self._opts.copy(), self._supports, self._epoch, self._revision)
+
     def _result(self, status: str, **details) -> dict:
         return dict(status=status, revision=self._revision, **details)
 
@@ -182,10 +220,18 @@ class Editor:
                 return self._result("STALE")
             trial = self._scene.fork()
             trial.set_rule(a, b, clearance, policy, same_zone_only)
+            changed = {a, b}
             for up, down in self._supports:
-                # Look at the class rule underneath the private exemption.
+                if {trial.class_of(up), trial.class_of(down)} != changed:
+                    continue
+                # A named resting contact can waive the object's own clearance.
+                # Preserve it for an unchanged zero-gap contact rule. Otherwise
+                # the new class requirement must permit the support on its own.
+                if (self._support_policies[up, down] == Policy.ALLOW_CONTACT and
+                        policy == Policy.ALLOW_CONTACT and clearance == 0):
+                    continue
                 trial.set_pair_policy(up, down, Policy.CHECK)
-                if trial.rule_for(up, down)[0] != 0:
+                if policy == Policy.IGNORE or trial.rule_for(up, down)[0] != 0:
                     raise ValueError("rule conflicts with named support")
                 trial.set_pair_policy(up, down, Policy.IGNORE)
             trial.check_all(self._opts)
@@ -209,33 +255,24 @@ class Editor:
 
     def _expand(self, targets: Mapping[int, np.ndarray]) -> dict[int, np.ndarray]:
         """Targets for roots -> targets for every member of the assemblies."""
-        s = self._scene
-        goals: dict[int, np.ndarray] = {}
-        for key, value in targets.items():
-            i = index(key)
-            if i not in self._groups:
-                raise ValueError("supply live assembly roots only")
-            old = s.transform(i)
-            goal = screw_pose(old, np.array(value, dtype=float, copy=True), 1.0)
-            goals[i] = goal
-            if len(self._groups[i]) == 1:
-                continue
-            relative = np.eye(4)
-            mid = screw_pose(old, goal, 0.5)
-            for j in self._groups[i][1:]:
-                child = s.transform(j)
-                # Pose of the member in the root's frame; it must stay the same.
-                relative[:3, :3] = old[:3, :3].T @ child[:3, :3]
-                relative[:3, 3] = old[:3, :3].T @ (child[:3, 3] - old[:3, 3])
-                target = goal @ relative
-                # Independent shortest-angle interpolation can pick opposite
-                # branches at a half turn. Never accept a split assembly.
-                if not np.allclose(screw_pose(child, target, 0.5), mid @ relative, atol=1e-9, rtol=0):
-                    raise ValueError("ambiguous assembly turn; specify an intermediate pose")
-                goals[j] = target
-        if not goals:
-            raise ValueError("empty transaction")
-        return goals
+        return _expand_assemblies(self._scene, self._groups, targets)
+
+    def assembly_members(self, root: int) -> tuple[int, ...]:
+        """Read-only membership for a view or a reference scene."""
+        with self._lock:
+            return tuple(self._groups[index(root)])
+
+    def expand_targets(self, expected: int, targets: Mapping[int, np.ndarray]) -> tuple[dict, bool]:
+        """Resolve a proposal from this revision, including its support constraint.
+
+        A refused pose can still be drawn. The returned Boolean is only the
+        support verdict, never an authorisation to commit or a sweep result.
+        """
+        with self._lock:
+            if expected != self._revision:
+                raise RuntimeError("stale target revision")
+            goals = self._expand(targets)
+            return goals, self._support_ok(goals)
 
     def _support_ok(self, goals: Mapping[int, np.ndarray]) -> bool:
         """True if no named support pair is penetrated at the end of the move."""
@@ -334,3 +371,33 @@ class Editor:
         """Independent copy of the committed poses and rules for read-only diagnostics."""
         with self._lock:
             return self._scene.fork()
+
+
+def _expand_assemblies(scene, groups, targets):
+    """Expand absolute root targets from a fixed base for sweeps and endpoint trials."""
+    goals = {}
+    for key, value in targets.items():
+        i = index(key)
+        if i not in groups:
+            raise ValueError("supply live assembly roots only")
+        old = scene.transform(i)
+        goal = screw_pose(old, np.array(value, dtype=float, copy=True), 1.0)
+        goals[i] = goal
+        if len(groups[i]) == 1:
+            continue
+        relative = np.eye(4)
+        mid = screw_pose(old, goal, 0.5)
+        for j in groups[i][1:]:
+            child = scene.transform(j)
+            # Pose of the member in the root's frame; it must stay the same.
+            relative[:3, :3] = old[:3, :3].T @ child[:3, :3]
+            relative[:3, 3] = old[:3, :3].T @ (child[:3, 3] - old[:3, 3])
+            target = goal @ relative
+            # Independent shortest-angle interpolation can pick opposite
+            # branches at a half turn. Never accept a split assembly.
+            if not np.allclose(screw_pose(child, target, 0.5), mid @ relative, atol=1e-9, rtol=0):
+                raise ValueError("ambiguous assembly turn; specify an intermediate pose")
+            goals[j] = target
+    if not goals:
+        raise ValueError("empty transaction")
+    return goals

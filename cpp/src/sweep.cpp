@@ -67,7 +67,7 @@ Box3d placed_box(const Mesh& M, const Xform& X) {
     X.apply(c, wc);
     for (int i = 0; i < 3; ++i) {
         double r = std::fabs(X.R[i][0]) * h[0] + std::fabs(X.R[i][1]) * h[1] + std::fabs(X.R[i][2]) * h[2];
-        r += 8.0 * DBL_EPSILON * (std::fabs(wc[i]) + r) + 1e-12;
+        r += 8.0 * DBL_EPSILON * (std::fabs(wc[i]) + r + M.max_abs + std::fabs(X.t[i])) + 1e-12;
         b.lo[i] = wc[i] - r;
         b.hi[i] = wc[i] + r;
     }
@@ -477,7 +477,7 @@ SweepResult Scene::sweep(const u32* ids, const Xform* targets, size_t n, const O
                 report(h);
                 return false;
             }
-            const double d = ans.lower;  // certified; equals the distance whenever the search was right
+            const double d = std::max(0.0, ans.lower - relative_guard(MA, XA, MB, XB, o));
             if (d <= need + so.tol) {
                 if (first) return true;
                 h.status = J.required > 0.0 ? Status::Clearance : Status::Contact;
@@ -618,7 +618,7 @@ SweepResult Scene::sweep(const u32* ids, const Xform* targets, size_t n, const O
             if (rigid) {  // clear at the start: by more than the drift?
                 const PairAnswer q = pair_distance(MA, A.xf, MB, B.xf, need + 2.0 * drift + 1e-12, need, sta, stb, o.max_visits, true, o.eps_clear, need);
                 n_steps.fetch_add(1, std::memory_order_relaxed);
-                if (!q.incomplete && q.lower - drift > need) return settled();
+                if (!q.incomplete && q.lower - drift - relative_guard(MA, A.xf, MB, B.xf, o) > need) return settled();
             }
         }
         if (advance(J, 0.0, sta, stb, true)) sample(J, false);

@@ -9,8 +9,13 @@
 // Not thread-safe: one thread drives a Scene (it parallelises internally).
 #pragma once
 
+#include <bitset>
+#include <cfloat>
+#include <cmath>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -39,12 +44,12 @@ enum class Status : u8 {
 struct Clash {
     u32 a = 0, b = 0;  // instance ids, a < b
     Status status = Status::Clear;
-    bool exact = false;        // `distance` is the minimum, to within eps_clear (false: an upper bound from any-hit mode)
-    double distance = 0;       // surface-to-surface distance in metres (0 when touching)
+    bool exact = false;        // completed in-range traversal without early exit. No guarantee of metric accuracy.
+    double distance = 0;       // policy query value (m). Certification can reduce it below the witness distance.
     double required = 0;       // clearance required for this pair
-    double pa[3] = {0, 0, 0};  // closest points, world frame
+    double pa[3] = {0, 0, 0};  // surface witnesses, world frame, valid only with triangle ids
     double pb[3] = {0, 0, 0};
-    u32 ta = kNoTri, tb = kNoTri;  // closest triangles (original indices in each asset)
+    u32 ta = kNoTri, tb = kNoTri;  // witness triangles (original indices in each asset)
 };
 
 struct Options {
@@ -55,7 +60,7 @@ struct Options {
     double eps_depth = 5e-4;     // penetration tolerated where contact is allowed (0.5 mm)
     double cache_margin = 0.05;  // extra search radius spent to earn skip-bounds while dragging
     int threads = 0;             // 0 = all hardware threads
-    bool any_hit = false;        // stop at the first violating triangle pair (distance becomes an upper bound)
+    bool any_hit = false;        // stop at the first violating triangle pair, without measuring the minimum
     bool use_cache = true;       // temporal coherence on the move() path
     bool classify = true;        // tell Hard from Contact also for pairs where contact is not allowed anyway
     u32 max_visits = 0;          // per-pair traversal budget, 0 = unlimited; exceeding it yields Status::Unknown
@@ -144,6 +149,15 @@ inline double violation_distance(double required, const Options& o) {
     return d > o.eps_touch ? d : o.eps_touch;
 }
 
+// Large local coordinates can cancel against a placement. A small final
+// world position is not evidence that the relative arithmetic was accurate.
+inline double relative_guard(const Mesh& a, const Xform& xa, const Mesh& b, const Xform& xb, const Options& o) {
+    double scale = a.max_abs + b.max_abs;
+    for (int k = 0; k < 3; ++k) scale += std::fabs(xa.t[k] - xb.t[k]);
+    const double error = 64.0 * DBL_EPSILON * scale;
+    return error > o.eps_clear ? error : 0.0;
+}
+
 class Scene {
    public:
     static constexpr int kMaxClasses = 64;
@@ -189,6 +203,10 @@ class Scene {
     // the one written in the class rule (and the objects' own), so a pair switched to Check
     // must keep that distance even where the class rule itself is Ignore or AllowContact.
     void set_pair_policy(u32 a, u32 b, Policy policy);
+    // Explicit exceptions are distinct from inherited class defaults (including AllowContact).
+    std::optional<Policy> pair_policy(u32 a, u32 b) const;
+    void clear_pair_policy(u32 a, u32 b);
+    std::tuple<double, Policy, bool> class_rule(u16 ca, u16 cb) const;
     // Note: changing rules does not re-evaluate anything; call check_all() afterwards.
 
     size_t num_meshes() const { return meshes_.size(); }
@@ -209,6 +227,12 @@ class Scene {
 
     // Plant-wide check from scratch (scenario 3).  Replaces the violation set.
     Stats check_all(const Options& o);
+    // Only query instances of classes in 'from', keeping neighbours in 'to'.
+    // Return a separate result, leaving the global violation set intact.
+    struct Roles {
+        std::bitset<kMaxClasses> from, to;
+    };
+    Stats check_roles(const Options& o, const Roles& roles, std::vector<Clash>& results);
     // Apply new placements to n objects and update the violation set incrementally
     // (scenario 1).  rigid_group = true declares that the n objects moved together as
     // one rigid body, so results among them are kept; the declaration is verified, and
@@ -233,7 +257,7 @@ class Scene {
     std::vector<Clash> check_all_reference(const Options& o) const;
 
     // Broad phase only: every pair of objects that could violate its rule.
-    std::vector<Candidate> candidates(const Options& o);
+    std::vector<Candidate> candidates(const Options& o, const Roles* roles = nullptr);
     // Narrow phase for one candidate; returns true if it is a violation.
     bool evaluate(const Candidate& c, const Options& o, Clash& out) const;
     // Replace the violation set.
@@ -310,6 +334,7 @@ class Scene {
     // so only containment is left to check.
     void eval_pair(const Candidate& c, const Options& o, bool dynamic, bool brute, EvalOut& out, bool known_apart = false) const;
     void record(const Clash& c);
+    Stats scan(const Options& o, const Roles* roles, std::vector<Clash>* results);
 
     // Caller's placement -> placement of the engine's copy of the asset.
     Xform internal_xf(u32 mesh, const Xform& xf) const;

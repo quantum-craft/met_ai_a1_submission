@@ -143,7 +143,7 @@ std::shared_ptr<Mesh> principal_frame_copy(const Mesh& M);
 
 struct PairAnswer {
     bool within = false;     // some triangle pair at distance <= dmax was found
-    bool exact = false;      // `dist` is the exact minimum (no early exit, complete)
+    bool exact = false;      // completed in-range search without early exit, not a bound on metric error
     bool incomplete = false; // budget exhausted: nothing is proven
     double dist = 0;         // best distance found (valid if any pair was tested)
     double lower = 0;        // certified lower bound on the true distance

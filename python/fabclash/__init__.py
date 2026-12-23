@@ -12,19 +12,29 @@ from .grid_import import load_editor
 STATUS_NAMES = {0: "clear", 1: "clearance", 2: "contact", 3: "hard", 4: "contained", 5: "unknown"}
 
 
-def clash_table(scene, names=None):
+def clash_table(scene, names=None, *, clashes=None):
     """The scene's current violations as a list of dicts, worst first (hard, contained,
     unknown, contact, clearance by increasing distance).  ``names`` optionally maps an
-    instance id to a label."""
-    c = scene.clashes()
+    instance id to a label. Pass the arrays from check_roles as ``clashes`` for
+    a scoped report. ta/tb identify original faces, or None without evidence."""
+    c = scene.clashes() if clashes is None else clashes
     rank = {3: 0, 4: 1, 5: 2, 2: 3, 1: 4}
     rows = []
     for i in range(len(c["a"])):
         a, b, st = int(c["a"][i]), int(c["b"][i]), int(c["status"][i])
+        ta, tb = int(c["ta"][i]), int(c["tb"][i])
         rows.append(dict(a=a, b=b, status=STATUS_NAMES[st], distance=float(c["distance"][i]), required=float(c["required"][i]),
                          exact=bool(c["exact"][i]), point_a=c["pa"][i].tolist(), point_b=c["pb"][i].tolist(),
+                         ta=ta if ta >= 0 else None, tb=tb if tb >= 0 else None,
                          name_a=None if names is None else names[a], name_b=None if names is None else names[b], _rank=rank[st]))
     rows.sort(key=lambda r: (r["_rank"], r["distance"], r["a"], r["b"]))
     for r in rows:
         del r["_rank"]
     return rows
+
+
+from .measure import MeasurementSnapshot, measurement_snapshot, measure_clearance  # noqa: E402
+from .reports import measure_columns, scan_plant  # noqa: E402
+from .support import bind_supports  # noqa: E402
+from .detail import audit_volumes, measure_interference, plant_details  # noqa: E402
+from .layout import LayoutTrial  # noqa: E402

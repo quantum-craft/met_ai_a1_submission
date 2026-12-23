@@ -136,6 +136,7 @@ class FabModel:
 
     def __init__(self, keep_geometry=False):
         self.geometry = {} if keep_geometry else None  # asset name -> (vertices, triangles), for drawing
+        self._unwelded = {}  # preserve part topology where coincident vertices get welded
         self.mesh_names = []
         self.meshes = []
         self.mesh_lo = []
@@ -170,6 +171,11 @@ class FabModel:
             self.geometry[name] = (V, T)
         self.mesh_names.append(name)
         self.meshes.append(Mesh(V, T, max_leaf))
+        if self.meshes[-1].num_verts < len(V):
+            raw = V.copy(), T.copy()
+            for arr in raw:
+                arr.flags.writeable = False
+            self._unwelded[len(self.meshes) - 1] = raw
         self.mesh_lo.append(V.min(0))
         self.mesh_hi.append(V.max(0))
         return len(self.meshes) - 1

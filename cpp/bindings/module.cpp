@@ -33,6 +33,13 @@ u16 checked_class(unsigned id) {
     return static_cast<u16>(id);
 }
 
+Scene::Roles class_roles(const std::vector<unsigned>& from, const std::vector<unsigned>& to) {
+    Scene::Roles roles;
+    for (auto id : from) roles.from.set(checked_class(id));
+    for (auto id : to) roles.to.set(checked_class(id));
+    return roles;
+}
+
 Xform xf_from(const arr_d& m) {
     if (m.ndim() != 2 || m.shape(0) != 4 || m.shape(1) != 4) throw std::invalid_argument("transform must be a 4x4 matrix");
     return Xform::from_matrix4(m.data());
@@ -77,6 +84,67 @@ py::dict answer_dict(const PairAnswer& r, const Mesh& A, const Mesh& B) {
     d["visits"] = r.visits;
     d["tri_tests"] = r.tri_tests;
     return d;
+}
+
+// One strict, unlimited-radius query, in A's coordinates. Keep the BVH leaf
+// indices until we have checked each witness against the actual face. This
+// costs O(1) after traversal, with no reverse lookup by original triangle id.
+py::dict measure_pair(const Scene& s, u32 a, u32 b, u32 max_visits) {
+    if (a == b || !s.alive(a) || !s.alive(b)) throw std::invalid_argument("measure_pair: expected two distinct live instances");
+    // Retain immutable assets and copy poses before releasing the GIL. In
+    // particular, a later insertion can relocate the instance vector.
+    const auto asset_a = s.mesh_ptr(s.mesh_of(a)), asset_b = s.mesh_ptr(s.mesh_of(b));
+    const Mesh& A = *asset_a;
+    const Mesh& B = *asset_b;
+    const Xform xa = s.transform(a);
+    const auto rel = make_rel<double>(xa, s.transform(b));
+    Xform xb;
+    double scale = A.max_abs + B.max_abs;
+    double offset = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        std::copy_n(rel.R[i], 3, xb.R[i]);
+        xb.t[i] = rel.t[i];
+        scale += std::fabs(rel.t[i]);
+        offset = std::max(offset, std::fabs(xa.t[i]));
+    }
+    PairAnswer r;
+    {
+        py::gil_scoped_release nogil;
+        r = pair_distance(A, Xform::identity(), B, xb, 1e150, 0.0, kNoTri, kNoTri, max_visits, true);
+    }
+    double witness = std::numeric_limits<double>::infinity(), surface_error = witness;
+    if (r.ta != kNoTri && r.tb != kNoTri) {
+        Vec3<double> at[3], bt[3];
+        load_tri(A.tri.data() + 9 * static_cast<size_t>(r.ta), at);
+        load_tri_xf(B.tri.data() + 9 * static_cast<size_t>(r.tb), rel, bt);
+        const Vec3<double> p(r.pa[0], r.pa[1], r.pa[2]), q(r.pb[0], r.pb[1], r.pb[2]);
+        const double ep = len2(p - closest_on_triangle(p, at[0], at[1], at[2]));
+        const double eq = len2(q - closest_on_triangle(q, bt[0], bt[1], bt[2]));
+        if (std::isfinite(ep) && std::isfinite(eq)) surface_error = std::sqrt(std::max(ep, eq));
+        witness = std::sqrt(len2(p - q));
+        // Only the displayed points need the world translation.
+        const double pa[] = {p.x, p.y, p.z}, pb[] = {q.x, q.y, q.z};
+        xa.apply(pa, r.pa);
+        xa.apply(pb, r.pb);
+    }
+    py::dict d = answer_dict(r, A, B);
+    d["witness_m"] = witness;
+    d["surface_error_m"] = surface_error;
+    d["scale_m"] = scale;
+    d["world_scale_m"] = scale + offset;
+    return d;
+}
+
+py::tuple candidate_arrays(const std::vector<Candidate>& c) {
+    const py::ssize_t n = static_cast<py::ssize_t>(c.size());
+    py::array_t<u32> a(n), b(n);
+    py::array_t<double> req(n);
+    for (py::ssize_t i = 0; i < n; ++i) {
+        a.mutable_data()[i] = c[i].a;
+        b.mutable_data()[i] = c[i].b;
+        req.mutable_data()[i] = c[i].required;
+    }
+    return py::make_tuple(a, b, req);
 }
 
 py::dict stats_dict(const Stats& s) {
@@ -359,6 +427,14 @@ PYBIND11_MODULE(_fabclash, m) {
         .def_readonly("sphere_r", &Mesh::sphere_r)
         .def_readonly("max_abs", &Mesh::max_abs)
         .def_readonly("max_edge", &Mesh::max_edge)
+        .def("geometry", [](const Mesh& m) {
+            py::array_t<double> v({py::ssize_t(m.num_verts), py::ssize_t(3)});
+            py::array_t<u32> t({py::ssize_t(m.num_tris), py::ssize_t(3)});
+            std::copy(m.vpos.begin(), m.vpos.end(), v.mutable_data());
+            for (size_t i = 0; i < m.num_tris; ++i)
+                std::copy_n(m.tri_v.data() + 3 * i, 3, t.mutable_data() + 3 * static_cast<size_t>(m.tri_id[i]));
+            return py::make_tuple(v, t);
+        }, "Copies of local welded vertices and indexed faces in original triangle order.")
         .def_property_readonly("num_nodes", [](const Mesh& M) { return M.nodes.size(); })
         .def_property_readonly("num_components", [](const Mesh& M) { return M.comp_rep.size(); })
         .def_property_readonly("lo", [](const Mesh& M) { return vec3(M.lo); })
@@ -637,6 +713,15 @@ PYBIND11_MODULE(_fabclash, m) {
             py::arg("class_a"), py::arg("class_b"), py::arg("clearance") = 0.0, py::arg("policy") = Policy::Check,
             py::arg("same_zone_only") = false)
         .def("set_pair_policy", &Scene::set_pair_policy)
+        .def("pair_policy", &Scene::pair_policy, py::arg("a"), py::arg("b"),
+             "Explicit pair override only. None means the class rule applies, subject to group exclusions.")
+        .def("clear_pair_policy", &Scene::clear_pair_policy, py::arg("a"), py::arg("b"),
+             "Remove a named override. Run check_all after changing rules.")
+        .def("class_rule", &Scene::class_rule, py::arg("class_a"), py::arg("class_b"),
+             "Class defaults (clearance, policy, same_zone_only), before instance margins and named overrides.")
+        .def("measure_pair", &measure_pair, py::arg("a"), py::arg("b"), py::arg("max_visits") = 0u,
+             "Strict FP64 surface query on the original assets. World points, local witness distance and face residual in m. "
+             "Does not evaluate clearance policies or solid containment.")
         .def_property_readonly("num_meshes", &Scene::num_meshes)
         .def_property_readonly("num_instances", &Scene::num_instances)
         .def_property_readonly("num_world_triangles", &Scene::num_world_triangles)
@@ -687,6 +772,20 @@ PYBIND11_MODULE(_fabclash, m) {
                 return stats_dict(st);
             },
             py::arg("options") = Options(), "Plant-wide check from scratch; replaces the violation set.")
+        .def(
+            "check_roles",
+            [](Scene& s, const std::vector<unsigned>& from, const std::vector<unsigned>& to, Options o) {
+                const auto roles = class_roles(from, to);
+                Stats st;
+                std::vector<Clash> rows;
+                {
+                    py::gil_scoped_release nogil;
+                    st = s.check_roles(o, roles, rows);
+                }
+                return py::make_tuple(stats_dict(st), clash_dict(rows));
+            },
+            py::arg("classes_a"), py::arg("classes_b"), py::arg("options") = Options(),
+            "Class-scoped (stats, violations) without replacing the scene's full violation set.")
         .def(
             "check_all_filtered",
             [](Scene& s, const Options& o, u32 filter_visits) {
@@ -883,17 +982,22 @@ PYBIND11_MODULE(_fabclash, m) {
                     py::gil_scoped_release nogil;
                     c = s.candidates(o);
                 }
-                const py::ssize_t n = static_cast<py::ssize_t>(c.size());
-                py::array_t<u32> a(n), b(n);
-                py::array_t<double> req(n);
-                for (py::ssize_t i = 0; i < n; ++i) {
-                    a.mutable_data()[i] = c[static_cast<size_t>(i)].a;
-                    b.mutable_data()[i] = c[static_cast<size_t>(i)].b;
-                    req.mutable_data()[i] = c[static_cast<size_t>(i)].required;
-                }
-                return py::make_tuple(a, b, req);
+                return candidate_arrays(c);
             },
-            py::arg("options") = Options(), "Broad phase only: (a, b, required) for every pair that could violate its rule.");
+            py::arg("options") = Options(), "Broad phase only: (a, b, required) for every pair that could violate its rule.")
+        .def(
+            "role_candidates",
+            [](Scene& s, const std::vector<unsigned>& from, const std::vector<unsigned>& to, Options o) {
+                const auto roles = class_roles(from, to);
+                std::vector<Candidate> c;
+                {
+                    py::gil_scoped_release nogil;
+                    c = s.candidates(o, &roles);
+                }
+                return candidate_arrays(c);
+            },
+            py::arg("classes_a"), py::arg("classes_b"), py::arg("options") = Options(),
+            "Class-scoped broad phase. Same (a, b, required) arrays as candidates, with a < b.");
 
     m.def(
         "screw_pose", [](const arr_d& from, const arr_d& to, double t) { return mat4(screw_pose(xf_from(from), xf_from(to), t)); },

@@ -18,6 +18,7 @@ using Clock = std::chrono::steady_clock;
 inline double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 inline u64 pair_key(u32 a, u32 b) { return (static_cast<u64>(a) << 32) | b; }
+inline bool by_pair(const Clash& x, const Clash& y) { return pair_key(x.a, x.b) < pair_key(y.a, y.b); }
 
 // A rigid-group move is accepted as rigid if no point deviates by more than kRigidTol
 // from the common motion; the deviations are accumulated per object and the general
@@ -192,7 +193,8 @@ void Scene::refresh_boxes(Instance& I, double touch) const {
     I.xf.apply(c, wc);
     for (int i = 0; i < 3; ++i) {
         double r = std::fabs(I.xf.R[i][0]) * h[0] + std::fabs(I.xf.R[i][1]) * h[1] + std::fabs(I.xf.R[i][2]) * h[2];
-        r += 8.0 * DBL_EPSILON * (std::fabs(wc[i]) + r) + 1e-12;  // absorb rounding: the box must enclose
+        // Round outwards using the operands too, even when wc is nearly zero.
+        r += 8.0 * DBL_EPSILON * (std::fabs(wc[i]) + r + M.max_abs + std::fabs(I.xf.t[i])) + 1e-12;
         I.box.lo[i] = wc[i] - r;
         I.box.hi[i] = wc[i] + r;
     }
@@ -267,9 +269,29 @@ void Scene::set_rule(u16 ca, u16 cb, double clearance, Policy policy, bool same_
 }
 
 void Scene::set_pair_policy(u32 a, u32 b, Policy policy) {
-    if (a == b || a >= inst_.size() || b >= inst_.size()) throw std::invalid_argument("Scene::set_pair_policy: bad pair");
+    if (a == b || !alive(a) || !alive(b)) throw std::invalid_argument("Scene::set_pair_policy: bad pair");
     pair_policy_[pair_key(std::min(a, b), std::max(a, b))] = policy;
     inst_[a].paired = inst_[b].paired = true;
+}
+
+std::optional<Policy> Scene::pair_policy(u32 a, u32 b) const {
+    if (a == b || !alive(a) || !alive(b)) throw std::invalid_argument("Scene::pair_policy: bad pair");
+    const auto it = pair_policy_.find(pair_key(std::min(a, b), std::max(a, b)));
+    if (it == pair_policy_.end()) return std::nullopt;
+    return it->second;
+}
+
+void Scene::clear_pair_policy(u32 a, u32 b) {
+    if (a == b || !alive(a) || !alive(b)) throw std::invalid_argument("Scene::clear_pair_policy: bad pair");
+    // paired is a lookup hint. Other named contacts on these objects may still exist.
+    // influence_of already covers all class policies, so no tree update is needed.
+    pair_policy_.erase(pair_key(std::min(a, b), std::max(a, b)));
+}
+
+std::tuple<double, Policy, bool> Scene::class_rule(u16 ca, u16 cb) const {
+    if (ca >= kMaxClasses || cb >= kMaxClasses) throw std::invalid_argument("Scene::class_rule: class id out of range");
+    const size_t i = static_cast<size_t>(ca) * kMaxClasses + cb;
+    return {rule_clear_[i], static_cast<Policy>(rule_policy_[i]), rule_zone_[i] != 0};
 }
 
 u64 Scene::num_world_triangles() const {
@@ -355,7 +377,8 @@ void Scene::eval_pair(const Candidate& c, const Options& o, bool dynamic, bool b
     const double need = violation_distance(c.required, o);  // a triangle pair this close is a violation
     // On the dynamic path the search reaches a little farther than needed: the extra
     // distance it certifies is what later lets move() skip this pair without any work.
-    const double search = dynamic && o.use_cache ? need + o.cache_margin : need;
+    const double guard = relative_guard(MA, A.xf, MB, B.xf, o);
+    const double search = need + guard + (dynamic && o.use_cache ? o.cache_margin : 0.0);
 
     out = EvalOut{};
     Clash& cl = out.clash;
@@ -433,7 +456,7 @@ void Scene::eval_pair(const Candidate& c, const Options& o, bool dynamic, bool b
         if (o.classify || c.policy == Policy::AllowContact) hard = penetration_exceeds(MA, A.xf, MB, B.xf, touch, o.eps_depth);
         out.t_penetration = static_cast<float>(secs(tq1, Clock::now()));
         if (c.policy == Policy::AllowContact && !hard) return;  // legitimate resting contact
-        fill(hard ? Status::Hard : Status::Contact, true);
+        fill(hard ? Status::Hard : Status::Contact, ans.exact);
         return;
     }
 
@@ -444,11 +467,11 @@ void Scene::eval_pair(const Candidate& c, const Options& o, bool dynamic, bool b
         const int in_b = in_a == 1 ? 0 : contains_component(MB, B.xf, MA, A.xf);
         out.t_inside = static_cast<float>(secs(tq1, Clock::now()));
         if (in_a == 1 || in_b == 1) {
-            if (!brute && !ans.exact) {  // report the true surface distance for the record
+            if (!brute && !ans.exact) {  // collect surface witnesses even outside the initial search radius
                 ans = pair_distance(MA, A.xf, MB, B.xf, 1e150, touch, kNoTri, kNoTri, 0, true, o.eps_clear);
                 count(ans);
             }
-            fill(Status::Contained, true);
+            fill(Status::Contained, ans.exact);
             return;
         }
         if (in_a < 0 || in_b < 0) {
@@ -458,10 +481,14 @@ void Scene::eval_pair(const Candidate& c, const Options& o, bool dynamic, bool b
     }
 
     if (ans.ta != kNoTri && ans.dist <= need) {
-        fill(Status::Clearance, brute || ans.exact);
+        fill(Status::Clearance, ans.exact);
         return;
     }
     out.lower = brute ? ans.dist : ans.lower;  // clear, and at least this far apart
+    if (!known_apart && guard > 0.0) {
+        out.lower = std::max(0.0, out.lower - guard);
+        if (out.lower <= need) fill(Status::Unknown, false);
+    }
 }
 
 void Options::validate() const {
@@ -513,7 +540,7 @@ bool Scene::prepare_projection(double touch) {
     return true;
 }
 
-std::vector<Candidate> Scene::candidates(const Options& o) {
+std::vector<Candidate> Scene::candidates(const Options& o, const Roles* roles) {
     o.validate();
     if (rules_dirty_ || boxes_touch_ != o.eps_touch) refresh_rules(o.eps_touch);
     const bool projected = o.use_obb && o.use_projection && prepare_projection(o.eps_touch);
@@ -521,17 +548,25 @@ std::vector<Candidate> Scene::candidates(const Options& o) {
     std::vector<std::vector<Candidate>> local(static_cast<size_t>(pool->size()));
     pool->parallel_for(inst_.size(), 64, [&](int w, size_t i) {
         const Instance& A = inst_[i];
-        if (!A.alive) return;
+        if (!A.alive || (roles && !roles->from[A.cls])) return;
         auto& out = local[static_cast<size_t>(w)];
         tree_.query(A.fat, [&](u32 j) {
-            if (j <= i) return;
+            // In a one-sided query a building can have a smaller id than the only
+            // equipment that will visit it. De-duplicate only if both directions run.
+            if (roles) {
+                const auto cls = inst_[j].cls;
+                if (i == j || !roles->to[cls]) return;
+                if (j < i && roles->from[cls] && roles->to[A.cls]) return;
+            } else if (j <= i) {
+                return;
+            }
             Candidate c;
-            if (!pair_rule(static_cast<u32>(i), j, c.required, c.policy)) return;
+            c.a = std::min(static_cast<u32>(i), j);
+            c.b = std::max(static_cast<u32>(i), j);
+            if (!pair_rule(c.a, c.b, c.required, c.policy)) return;
             const double need = violation_distance(c.required, o);
             if (box_dist2(A.box, inst_[j].box) > need * need) return;
-            if (o.use_obb && (A.obb_test || inst_[j].obb_test) && obb_apart(A, inst_[j], need)) return;
-            c.a = static_cast<u32>(i);
-            c.b = j;
+            if (o.use_obb && (A.obb_test || inst_[j].obb_test) && obb_apart(inst_[c.a], inst_[c.b], need)) return;
             out.push_back(c);
         }, projected ? A.proxy : DynamicTree::kNull);
     });
@@ -579,9 +614,17 @@ void Scene::install(std::vector<Clash>&& found) {
 }
 
 Stats Scene::check_all(const Options& o) {
+    return scan(o, nullptr, nullptr);
+}
+
+Stats Scene::check_roles(const Options& o, const Roles& roles, std::vector<Clash>& results) {
+    return scan(o, &roles, &results);
+}
+
+Stats Scene::scan(const Options& o, const Roles* roles, std::vector<Clash>* results) {
     Stats st;
     const auto t0 = Clock::now();
-    const std::vector<Candidate> cands = candidates(o);
+    const std::vector<Candidate> cands = candidates(o, roles);
     const auto t1 = Clock::now();
 
     auto pool = ThreadPool::acquire(o.threads);
@@ -659,7 +702,12 @@ Stats Scene::check_all(const Options& o) {
     st.candidates = cands.size();
     st.evaluated = cands.size() - st.reused;
     st.clashes = all.size();
-    install(std::move(all));
+    if (results) {
+        std::sort(all.begin(), all.end(), by_pair);
+        *results = std::move(all);
+    } else {
+        install(std::move(all));
+    }
     const auto t2 = Clock::now();
     st.t_broad = secs(t0, t1);
     st.t_narrow = secs(t1, t2);
@@ -960,7 +1008,7 @@ std::vector<Clash> Scene::clashes() const {
     std::vector<Clash> v;
     v.reserve(clashes_.size());
     for (const auto& kv : clashes_) v.push_back(kv.second);
-    std::sort(v.begin(), v.end(), [](const Clash& x, const Clash& y) { return x.a != y.a ? x.a < y.a : x.b < y.b; });
+    std::sort(v.begin(), v.end(), by_pair);
     return v;
 }
 

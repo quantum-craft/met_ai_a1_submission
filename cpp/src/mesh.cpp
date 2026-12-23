@@ -88,11 +88,18 @@ struct PosKey {
     bool operator==(const PosKey& o) const { return a == o.a && b == o.b && c == o.c; }
 };
 struct PosHash {
-    size_t operator()(const PosKey& k) const {
-        u64 h = k.a * 0x9E3779B97F4A7C15ull;
-        h ^= (k.b + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2));
-        h ^= (k.c + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2));
-        return static_cast<size_t>(h);
+    // Regular grids and doubles promoted from float often have identical low
+    // mantissa bits. Mix each axis into the low bits used by power-of-two
+    // bucket counts. Equality still compares all three exact coordinate keys.
+    static u64 mix(u64 x) noexcept {
+        // SplitMix64 finalizer (Stafford variant 13).
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    }
+    size_t operator()(const PosKey& k) const noexcept {
+        const u64 h = mix(k.a + 0x9e3779b97f4a7c15ull);
+        return static_cast<size_t>(mix(mix(h ^ k.b) ^ k.c));
     }
 };
 inline u64 bits_of(double x) {
