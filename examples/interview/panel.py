@@ -6,6 +6,8 @@ import omni.ui as ui
 import presentation as p
 from plant_tools import PlantTools, guarded_field
 from floor_controls import FloorControls
+from measure_ui import MeasureUI
+from batch_measure import Batch
 from coordinates import STEPS_UM
 
 ACTIVE = 0xFF875F18
@@ -124,6 +126,8 @@ def measure(app):
         with ui.HStack(height=0, spacing=5):
             app.choose[side] = button("", lambda k=side: app.choose_side(k), width=96, height=26)
             app.measure_labels[side] = caption(color=tint, size=13)
+            app.measure_ui.pick_button(side)
+    app.measure_ui.pick_controls()
     with strip(28):
         app.measure_now = button("Measure pair", app.measure_ids)
         app.swap_button = button("Swap", app.swap_pair, width=70)
@@ -154,11 +158,6 @@ def measure(app):
 
 
 def detail(app):
-    app.detail_box = strip()
-    with app.detail_box:
-        app.back_button = button("Back", app.back)
-        app.focus_button = button("Focus  (F)", app.focus)
-        app.isolate_button = button("Context", app.isolate)
     app.detail_card = ui.VStack(height=0)
     with app.detail_card, card():
         app.verdict = headline()
@@ -227,7 +226,8 @@ def build(app):
                 app.tabs["Edit"] = button("1  Edit", app.enter_edit)
                 app.tabs["Measure"] = button("2  Measure", lambda: app.switch_mode("Measure"))
                 app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect"))
-            app.scenario_label = caption(color=p.WHITE, size=13)
+            app.scenario_label = ui.Label("", height=18, word_wrap=False, elided_text=True,
+                                          style={"color": p.WHITE, "font_size": 13})
             app.view_status = caption(color=p.CYAN, size=13)
             app.return_view = button("Return view", app.return_from_locator, visible=False, height=25)
             app.alert = caption(color=p.GOLD)
@@ -252,9 +252,17 @@ def build(app):
                     app.input_tools = ui.VStack(height=0, spacing=4)
                     with app.input_tools:
                         input_tools(app)
+                    app.measure_ui = MeasureUI(app)
                     app.measure_bar = ui.VStack(height=0, spacing=4)
                     with app.measure_bar:
                         measure(app)
+                    app.detail_box = strip()
+                    with app.detail_box:
+                        app.back_button = button("Back", app.back)
+                        app.focus_button = button("Focus  (F)", app.focus)
+                        app.view_caption = caption("Background", color=p.MUTED, size=13)
+                    app.measure_ui.build_display(app.detail_box)
+                    app.batch = Batch(app)
                     app.pick_samples = strip()
                     with app.pick_samples:
                         button("Example: Machine + 15", lambda: app.open("move", placement="Move"))
@@ -429,12 +437,15 @@ def paint_detail(app):
     description = ("Interior point (m)" if row.get("regions") else "Nearest points (m)"
                    if len(points) == 2 else "Contact (m)" if points else "No verified point")
     app.location_heading.text = f"LOCATION    /    {description}"
+    # Keep a sub-micrometre gap from looking like two identical nearest points.
+    decimals = 9 if 0 < (row.get("surface_gap_m") or 0) < .001 else 6
     app.point_keys.visible = len(points) == 2
     app.point_table.visible = bool(points)
     for axis, widgets in enumerate(app.locations):
         for i, widget in enumerate(widgets):
             widget.visible = i < len(points)
-            widget.text = f"{points[i][axis]:.6f}" if i < len(points) else ""
+            widget.text = f"{points[i][axis]:.{decimals}f}" if i < len(points) else ""
+            widget.tooltip = f"{points[i][axis]:.16g} m" if i < len(points) else ""
     app.note.text = data["note"]
     app.note.visible = bool(data["note"])
     app.region_bar.visible = app.region_button.enabled
@@ -444,7 +455,6 @@ def paint_detail(app):
     app.back_button.text = "Plant" if app._column else "Back"
     if app.placing:
         app.back_button.text = "Back to edit"
-    app.isolate_button.visible = not app._column
     layout(app)
 
 

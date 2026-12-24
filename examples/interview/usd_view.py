@@ -39,6 +39,7 @@ from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
 
 from fabclash import fab, shapes
 from framing import fit_distance, locate_view
+from ghost import GhostLayer, draft_picks
 
 # One colour per object class, in the order of fab.CLASS_NAMES.
 CLASS_COLOR = {
@@ -60,6 +61,9 @@ ROLE_COLOR = {
     "alternative": (0.08, 0.80, 0.60),
     "locator": (0.015, 0.83, 1.00),
     "corners": (0.68, 1.00, 1.00),
+    "pick_a": (0.07, 0.45, 1.00),
+    "pick_b": (1.00, 0.73, 0.06),
+    "outline": CLASS_COLOR["access"],
 }
 GHOST_LOOKS = ("clear", "blocked", "review", "stop", "endpoint", "pair_a", "pair_b")
 # Keep-out volumes (work areas, escape routes) are rules, not things: hidden unless asked for.
@@ -96,6 +100,11 @@ class PlantView:
         self._volume_ids = set()
         self._pair = set()  # the same, for the highlighted pair
         self._locator = None  # focused id and the visibility settings to restore
+        self._ghost = GhostLayer(stage)
+        self.reveal = None
+        self._draft = {}  # ordered measurement picks before a pair report
+        self._foreground_ids = frozenset()
+        self._visible_copies = set()
         self._alternative = {}  # id -> low z at its alternative pose
         self._only = False  # intersection without context
         self._cut = None  # hide everything whose lowest point is at or above this height
@@ -113,11 +122,14 @@ class PlantView:
     def load(self, scenario) -> None:
         """Throw the old stage content away and draw the scenario from scratch."""
         stage, m = self.stage, scenario.model
+        self._ghost.clear()
+        self._draft.clear()
         if stage.GetPrimAtPath("/World"):
             stage.RemovePrim("/World")
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.Xform.Define(stage, "/World")
+        self.reveal = None
         self.model, self._ops = m, {}
         self._looks.clear()
         self._materials = {name: self._material(name, rgb) for name, rgb in {**CLASS_COLOR, **ROLE_COLOR}.items()}
@@ -170,6 +182,8 @@ class PlantView:
         if scenario.model is not self.model:
             self.load(scenario)
             return
+        self._ghost.clear()
+        self._set_draft({})
         self._reset_selection()
         self._remove_group("alternative")
         self._alternative.clear()
@@ -220,6 +234,7 @@ class PlantView:
         # require new transforms and bounds, even for a multi-assembly edit.
         self._instancer.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(self._positions))
         self.set_poses("committed", {i: pose for i, pose in zip(ids, poses) if i in self._subject})
+        self.set_poses("draft", {i: pose for i, pose in zip(ids, poses) if i in self._draft})
         self._apply_visibility()
 
     def _material(self, name: str, rgb) -> UsdShade.Material:
@@ -228,6 +243,10 @@ class PlantView:
         shader.CreateIdAttr("UsdPreviewSurface")
         shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
         shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.6)
+        if name in ("pick_a", "pick_b", "pair_a", "pair_b"):
+            # Faces almost parallel to a gap view receive little direct light.
+            intensity = .075 if name.startswith("pick") else .027
+            shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb) * intensity)
         if name in GHOST_LOOKS:
             # Copies of the subject overlap each other, and one object of a pair can be inside
             # the other; see-through keeps all of them readable.
@@ -292,6 +311,7 @@ class PlantView:
 
     def _reset_selection(self):
         self._reset_locator()
+        self.reveal = None
         self._remove_group("Inspection")
         self._remove_group("pair")
         self._pair.clear()
@@ -322,7 +342,9 @@ class PlantView:
                 self._only = bool(only)
             if not self._only:
                 UsdGeom.Xform.Define(self.stage, "/World/pair")
-                for i, look in ((a, "pair_a"), (b, "pair_b")):
+                # Keep both surfaces solid when there is no volume inside them.
+                prefix = "pick_" if row.get("surface_gap_m") and not data else "pair_"
+                for i, look in ((a, prefix + "a"), (b, prefix + "b")):
                     self._single("pair", i, look, poses[i])
                     if self.model.cls[i] == VOLUME_CLASS:
                         self._outline(i)
@@ -367,7 +389,7 @@ class PlantView:
             radius = min(.0075, float(np.ptp(v, axis=0).min()) * .01)
             verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], radius, seg=6)
                                         for a, b in lines)
-            self._triangles(f"/World/pair/o{i}/Outline", verts, faces, "access")
+            self._triangles(f"/World/pair/o{i}/Outline", verts, faces, "outline")
 
     def alternative(self, poses_or_None):
         """Substitute the moved instances without editing their original prototypes."""
@@ -383,8 +405,70 @@ class PlantView:
 
     def isolate(self, on: bool) -> None:
         """Draw only the highlighted pair, so that it can be seen whatever stands around it."""
+        self.reveal = None
+        self._ghost.clear()
         self._isolated = on
         self._apply_visibility()
+
+    @property
+    def background_mode(self):
+        if self._isolated:
+            return "isolate"
+        return "ghost" if self._ghost.layer is not None else "context"
+
+    @property
+    def foreground_ids(self):
+        return self._foreground_ids
+
+    def _set_draft(self, selected):
+        if selected == self._draft:
+            return
+        self._remove_group("draft")
+        self._draft = selected
+        if selected:
+            UsdGeom.Xform.Define(self.stage, "/World/draft")
+            for i, side in selected.items():
+                self._single("draft", i, "pick_" + side, self._committed[i])
+
+    def set_background(self, mode, opacity=.08, picks=()):
+        """Change the surroundings without replacing a locator, measured pair or intersection."""
+        if mode not in ("context", "isolate", "ghost"):
+            raise ValueError("Unknown background mode")
+        opacity = float(opacity)
+        if not 0. <= opacity <= 1.:
+            raise ValueError("Background opacity must be between 0 and 1")
+        if self._instancer is None:
+            return
+        if mode != "ghost":
+            self.reveal = None
+        selected = draft_picks(picks, len(self.model))
+        if (selected == self._draft and mode == self.background_mode
+                and (mode != "ghost" or self._ghost.opacity == opacity)
+                and not (mode == "isolate" and self._ghost.layer is not None)):
+            return
+        try:
+            self._set_draft(selected)
+            if mode == "ghost":
+                # Keep pair, evidence, locator and selection materials fully independent.
+                extra = ("alternative",) if self._editing_subject and not self._locator else (
+                    "committed", "alternative")
+                self._ghost.set(opacity, (*CLASS_COLOR, *extra))
+            else:
+                self._ghost.clear()
+            self._isolated = mode == "isolate"
+            self._apply_visibility()
+        except Exception:
+            self.clear_background()
+            raise
+
+    def clear_background(self):
+        """Remove this view's shader opinions and draft highlights, including at shutdown."""
+        self.reveal = None
+        self._ghost.clear()
+        self._set_draft({})
+        self._isolated = False
+        if self._instancer:
+            self._apply_visibility()
 
     def cut_above(self, z: float | None) -> None:
         """Stop drawing whatever lies entirely above ``z`` so that a storey can be seen from above."""
@@ -421,10 +505,16 @@ class PlantView:
             return False
         return editing or self._cut is None or self._low_z[i] < self._cut
 
-    def visible_body(self, i):
-        if self._locator is not None and i == self._locator[0]:
+    def visible_body(self, i, *, include_background=True):
+        """Constant-time pick and marker visibility for a local object ID."""
+        if self._only:
+            return False
+        if i in self._foreground_ids:
             return True
-        return not self._isolated and (i not in self._hidden or i in self._subject and self._subject_visible(i))
+        if self._isolated or self._ghost.opacity == 0. or (
+                not include_background and self._ghost.layer is not None):
+            return False
+        return 0 <= i < len(self.model) and (i not in self._hidden or i in self._visible_copies)
 
     def locate(self, i, *, aspect, fov_ratio):
         """Emphasize one committed object without changing the editor or a measurement."""
@@ -532,30 +622,66 @@ class PlantView:
         self._volumes = on
         self._apply_visibility()
 
+    def reveal_pair(self, eye, poses):
+        """Temporarily hide background above or in front of the measured pair.
+
+        Conservative boxes can hide extra neighbours. Keep the user's cut intact.
+        """
+        if self.reveal is not None:
+            self.reveal = None
+        elif self._pair and self.background_mode == "ghost":
+            from picking import segment_candidates
+            eye = np.asarray(eye)
+            _, _, low, high = _placement_data(self.model, list(poses), np.stack(list(poses.values())))
+            top = float(high[:, 2].max())
+            hide = set(np.flatnonzero(self._low_z >= top).tolist())
+            for lo, hi in zip(low, high):
+                for fraction in ((.5, .5, .5), (.5, .5, .1), (.5, .5, .9),
+                                 (.1, .1, .5), (.9, .9, .5), (.1, .9, .5), (.9, .1, .5)):
+                    pt = lo + (hi - lo) * fraction
+                    hide.update(segment_candidates(eye, pt-eye, self._box_lo, self._box_hi, 1.).tolist())
+            hide.difference_update(self._pair)
+            self.reveal = top, hide
+        self._apply_visibility()
+
     def _apply_visibility(self) -> None:
         off = self._subject | self._pair | set(self._alternative)
         located = self._locator[0] if self._locator is not None else None
+        foreground = set(self._pair)
         if located is not None:
-            off.add(located)
+            foreground.add(located)
+        if not self._pair:
+            foreground.update(i for i in self._draft if self._subject_visible(i))
+        self._foreground_ids = frozenset() if self._only else frozenset(foreground)
+        off.update(foreground)
+        if self.reveal is not None:
+            off.update(self.reveal[1])
         if self._cut is not None:
             off.update(np.flatnonzero(self._low_z >= self._cut).tolist())
         if not self._volumes:
             off.update(self._volume_ids)
-        self._hidden = off
-        self._instancer.CreateInvisibleIdsAttr(Vt.Int64Array(sorted(off)))
-        rest = "invisible" if self._isolated or self._only else "inherited"
+        if off != self._hidden or not self._instancer.GetInvisibleIdsAttr().HasAuthoredValueOpinion():
+            self._hidden = off
+            self._instancer.CreateInvisibleIdsAttr(Vt.Int64Array(sorted(off)))
+        hide_background = self._isolated or self._only or self._ghost.opacity == 0.
+        rest = "invisible" if hide_background else "inherited"
         self._instancer.CreateVisibilityAttr().Set(rest)
         # Keep the target/stop root look intact while hiding its children, so
         # restoring context never makes an unrequested ghost visible.
+        self._visible_copies.clear()
         for (group, i), op in self._ops.items():
             if group in ("pair", "locator"):
                 continue
-            hide = self._isolated or self._only or i in self._pair or i == located
-            if group == "alternative":
+            hide = hide_background or i in foreground or (self.reveal is not None and i in self.reveal[1])
+            if group == "draft":
+                hide = bool(self._pair) or i == located or i not in foreground
+            elif group == "alternative":
                 hide |= self._cut is not None and self._alternative[i] >= self._cut
                 hide |= i in self._volume_ids and not self._volumes
             else:
                 hide |= i in self._alternative or not self._subject_visible(i)
+            if not hide and group in ("alternative", "committed"):
+                self._visible_copies.add(i)
             prim = op.GetAttr().GetPrim()
             UsdGeom.Imageable(prim).CreateVisibilityAttr().Set("invisible" if hide else "inherited")
 
@@ -563,8 +689,8 @@ class PlantView:
 class Overlay:
     """What is drawn over the viewport: the measured gap, and the rail the subject is dragged along.
 
-    The rail is the only thing in the demo that takes mouse input in the 3D view.  It is
-    a straight line along the slider's axis.  A drag reports how far the mouse moved
+    Measure's picker has a separate gesture layer. The rail is a straight line
+    along the slider's axis. A drag reports how far the mouse moved
     along that line, in metres, computed from the mouse ray and the rail's own
     double-precision end points.  No pose is read from the stage, and the caller turns
     the distance into the same "offset in millimetres" the slider sends.
@@ -731,7 +857,7 @@ class Overlay:
                     sc.Points([[0, 0, 0]], colors=[dark], sizes=[15])
                     sc.Points([[0, 0, 0]], colors=[white], sizes=[10])
 
-    def measure(self, point_a, point_b, text: str, rgb=(1.0, 0.85, 0.1)) -> None:
+    def measure(self, point_a, point_b, text: str, rgb=(1.0, 0.85, 0.1), *, endpoints=False, tiny=False) -> None:
         """A line between two world points with a label at its middle."""
         colour = ui.color(*rgb)
         dark = ui.color(0.02, 0.04, 0.08)
@@ -742,10 +868,23 @@ class Overlay:
             sc.Line(a, b, color=dark, thickness=5)
             sc.Line(a, b, color=colour, thickness=3)
             sc.Points([a, b], colors=[dark, dark], sizes=[14, 14])
-            sc.Points([a, b], colors=[colour, colour], sizes=[10, 10])
+            inks = [ui.color(.29, .85, 1.), ui.color(1., .80, .24)] if endpoints else [colour, colour]
+            sc.Points([a, b], colors=inks, sizes=[10, 10])
             with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*mid)):
                 with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
                     self._callout(text, colour, dark)
+                    if tiny:
+                        # Schematic only. The measurement stays at its actual world coordinates.
+                        # The camera can orbit. Only the world markers encode A/B order.
+                        white = ui.color(1., 1., 1.)
+                        for thickness, ink in ((6, dark), (2, white)):
+                            sc.Line([-78, 138, 0], [78, 138, 0], color=ink, thickness=thickness)
+                            for x in (-78, 78):
+                                sc.Line([x, 128, 0], [x, 148, 0], color=ink, thickness=thickness)
+                        for x, y in ((-2, 0), (2, 0), (0, -2), (0, 2), (0, 0)):
+                            with sc.Transform(transform=sc.Matrix44.get_translation_matrix(x, 173+y, 0)):
+                                sc.Label("Gap diagram / Not to scale", color=dark if x or y else white,
+                                         size=16, alignment=ui.Alignment.CENTER)
 
     def destroy(self) -> None:
         self.remove_rail()

@@ -120,6 +120,7 @@ class PlantTools:
         if self.role_index.as_int:
             role = self.roles[self.role_index.as_int - 1]
             ids = [i for i in ids if model.cls[i] == role]
+        self.matches = tuple(ids)
         result = catalog.page(ids, number, catalog.OBJECTS_PER_PAGE)
         self.number = result.number
         self.jump.model.set_value(result.number)

@@ -391,6 +391,10 @@ class Keyboard:
                     c.discard()
                 return False
             return True
+        if key == "ESCAPE" and a.measure_ui.side:
+            if first:
+                a.measure_ui.stop_pick()
+            return False
         if a.located_id is not None:
             if first and key == "ESCAPE":
                 a.return_from_locator()

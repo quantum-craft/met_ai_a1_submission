@@ -54,3 +54,86 @@ def locate_view(lo, hi, i, *, aspect, fov_ratio, cut=None, hidden=()):
             if not np.any((enter <= leave) & (leave >= 0.) & (enter <= 1.)):
                 return target + ray, target, mode, height
     return target + rays[0], target, "isolated", cut
+
+
+def gap_frame(model, poses, a, b, *, aspect, fov_ratio, previous=None, close=True, view=None):
+    """Fit a gap broadside. Rank lines of sight to both true endpoints and the midpoint.
+
+    Test both meshes exactly, and avoid lines through surrounding boxes even
+    when initially isolated. The last value is a lens multiplier,
+    so a small gap can fill the frame without putting the near plane in it.
+    """
+    from picking import first_hit, segment_candidates
+
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    mid = .5 * (a + b)
+    gap = np.linalg.norm(b - a)
+    if gap <= 0:
+        return None
+    axis = (b - a) / gap
+    # Sweep the plane normal to the measurement, including directions below
+    # the horizon for gaps under an overhang. Do not aim straight up or down.
+    basis = np.eye(3)[np.argmin(abs(axis))]
+    u = np.cross(axis, basis)
+    u /= np.linalg.norm(u)
+    v = np.cross(axis, u)
+    angles = np.arange(24) * np.pi / 12
+    directions = np.outer(np.cos(angles), u) + np.outer(np.sin(angles), v)
+    preferred = np.array([.3, -.9, .35]) if previous is None else np.asarray(previous) - mid
+    preferred = preferred / max(1.e-12, np.linalg.norm(preferred))
+    factor = .36 if close else .18
+    distance = gap * max(1., aspect) / (fov_ratio * factor)
+    back = max(.25, distance)
+    zoom = min(18., back / distance)
+    # A small pitch often shows the two opposing faces better than the edge.
+    scores = .4 * (directions @ preferred) - abs(directions[:, 2] - .28)
+    rays = []
+    for i, pose in poses.items():
+        verts, tris = model.geometry[model.mesh_names[model.mesh[i]]]
+        rot, t = pose[:3, :3], pose[:3, 3]
+        rays.append((verts, tris, rot, t, (np.array([a, b, mid]) - t) @ rot))
+
+    def crowd(eye):
+        if not len(lo):
+            return 0
+        return sum(len(segment_candidates(eye, point - eye, lo, hi, 1. - 1.e-7))
+                   for point in (a, b, mid))
+
+    lo = hi = ()
+    if view is not None:
+        candidates = np.all((view._box_lo <= mid+back) & (view._box_hi >= mid-back), axis=1)
+        candidates[list(poses)] = False
+        if view.cut_height is not None:
+            candidates &= view._low_z < view.cut_height
+        if not view._volumes:
+            candidates[list(view._volume_ids)] = False
+        lo, hi = view._box_lo[candidates], view._box_hi[candidates]
+    # In an enclosed room the nominal camera can be behind a wall. Move
+    # closer without changing the measured segment or hiding any extra floors.
+    choices = []
+    for scale in (1., .64, .55):
+        if scale < 1. and (back*scale < .25 or (close and scale < .6)):
+            continue
+        for j in np.argsort(-scores):
+            if abs(directions[j, 2]) > .9999:
+                continue
+            eye = mid + back * scale * directions[j]
+            blocked = crowd(eye)
+            choices.append((blocked, -scores[j]+2.*(1.-scale), eye))
+        if any(not x[0] for x in choices):
+            break
+    best = None
+    for blocked, _, eye in sorted(choices, key=lambda item: item[:2]):
+        visible = np.ones(3, dtype=bool)
+        for verts, tris, rot, t, points in rays:
+            origin = (eye - t) @ rot
+            for k in np.flatnonzero(visible):
+                # The endpoint itself is supposed to touch its source mesh.
+                if first_hit(origin, points[k] - origin, verts, tris, limit=1. - 1.e-7) is not None:
+                    visible[k] = False
+        score = int(visible[0]) + int(visible[1]) + .5 * int(visible[2]) - min(1., blocked * .18)
+        if best is None or score > best[0]:
+            best = score, eye
+        if visible.all():
+            break
+    return best[1], mid, zoom

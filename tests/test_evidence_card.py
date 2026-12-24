@@ -11,6 +11,14 @@ import inspection  # noqa: E402
 import presentation as present  # noqa: E402
 
 
+def test_submicron_gap_text_does_not_round_to_contact():
+    assert present.display_gap(0.) == "0.000 mm"
+    assert present.display_gap(.01) == "10.000 mm"
+    assert present.display_gap(.00000025) == "0.25 um"
+    assert present.display_gap(-.00000001, signed=True) == "-0.01 um"
+    assert present.display_gap(.00000001, signed=True) == "+0.01 um"
+
+
 @pytest.fixture(scope="module")
 def inspector():
     demo = controller.Demo(keep_geometry=True)

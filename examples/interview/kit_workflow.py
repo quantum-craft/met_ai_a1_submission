@@ -1,4 +1,4 @@
-"""Headless Kit checks for app.py --check-workflow. No pointer or keyboard input."""
+"""Headless Kit checks for app.py --check-workflow. Uses only the process-local input buffer."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,6 +48,8 @@ def check_workflow(a, update):
     assert not a.selected_row and not a.measure_now.enabled and not a.tools.finder.collapsed
     assert not a.pair_ready and a.measure_picks == dict(a=None, b=None)
     layout("first entry")
+    from kit_measure import check_measure
+    check_measure(a, update)
     a.cameras.collapsed = False
     assert len(a.floor_controls._floors.levels) == 12 and a.floor_controls.show(0)
     frames()
@@ -101,6 +103,15 @@ def check_workflow(a, update):
         a.show_row(next(k for k, row in enumerate(a.rows)
                         if (row["a"], row["b"]) == (multi["a"], multi["b"])))
         assert a.region_bar.visible and len(a.selected_row["regions"]) == 3
+        pose, cut = a.camera_pose(), a.view.cut_height
+        a.measure_ui.set_mode("ghost")
+        visibility = a.view._hidden
+        a.measure_ui.reveal_pair()
+        assert a.view.reveal and a.view.cut_height == cut and a.view._hidden != visibility
+        a.measure_ui.reveal_pair()
+        assert a.view.reveal is None and a.view._hidden == visibility
+        a.measure_ui.set_mode("isolate")
+        same_camera(pose)
         a.next_region()
         assert a._region == 1
         if scope == "equipment_structure":
@@ -174,8 +185,25 @@ def check_workflow(a, update):
             moving = find_role("precision")
             a.tools.select(moving, "a")
             fixed = find_role("structure")
-            a.tools.select(fixed, "b")
-            a.measure_ids()
+            batch = a.batch
+            assert batch.job is None
+            batch.a.index.set_value(0)
+            batch.b.index.set_value(1)
+            batch.b.role.set_value(1 + batch.b.roles.index("structure"))
+            batch.order.set_value(0)
+            batch.query_mode.set_value(0)
+            batch.start()
+            for _ in range(200):
+                if batch.iterator is None:
+                    break
+                batch.step()
+                update()
+            assert batch.job.finished and batch.job.complete
+            entry = batch.job.rows[0]
+            assert entry["a"] == moving and entry["b"] == fixed
+            batch.open(entry, batch._generation)
+            a.measure_ui.set_mode("ghost")
+            assert a.view.foreground_ids == {moving, fixed}
             assert a.selected_row["a"] == moving and a.selected_row["b"] == fixed
             np.testing.assert_allclose(a.selected_row["overlap_m3"], .1)
             layout(f"import {version}")

@@ -21,7 +21,12 @@ C:\isaacsim\python.bat examples\interview\app.py --plant examples\plants\worksho
 
 按 `Check whole plant` 找支柱與儀器的 100 L 交集。點選該列後按 `Edit B`，在 X 位移欄輸入 `2000`（mm），按 `Apply preview`、`Commit layout`。按 `2 Measure` 查看同一對間隙 1,900 mm，回 `3 Inspect` 重查 0 筆。沒有違規時也可在 `Find object` 按角色或名稱搜尋，再按 `Edit`。
 
-**不必先知道物件編號。** 進入 `2 Measure`，若已有配對，可按 `Reset pair` 重新選取。用 `Find object` 的角色選單或文字搜尋找第一件，按 `Locate` 確認位置，再按 `Choose first (A)`。換角色或搜尋第二件，按 `Choose second (B)` → `Measure pair`。需要改選時用 `Change A` 或 `Change B`。樓層選單和手動高度在 `Cameras & visibility`，只影響顯示。
+**不必先知道物件編號。** 在 `2 Measure` 按 `Reset pair`，依想回答的問題操作。
+
+- **哪根支柱最近？** 展開 `Find nearest / Batch clearance`。以上面的 Workshop 為例，A 選 `Role` → `precision`，B 選 `Asset` → `Browse` → `post`。保留 `Nearest K`、`1`、`Distance`，按 `Find nearest`。每台設備各自排名，並列會一起列出。換廠時按實際資產選擇，內建廠房的柱子是 `column`。若要先看哪一對最缺間隙，改選 `Least margin`，再執行查詢。
+- **眼前兩件相隔多遠？** 按 `Pick A` 後在視埠點第一件，再按 `Pick B` 點第二件。若同一方向命中多件，從前到後的清單中選一件。也可用 `Find object` 依角色或名稱找物件，按 `Locate` 確認位置，再按 `Choose first (A)` 或 `Choose second (B)`。選好後按 `Measure pair`。
+
+進入明細後，按 `Focus (F)` 拉近間隙或交區。想保留周圍參照物，可從 `Focus` 旁的下拉選單改選 `Ghost`，用 `Opacity (%)` 調淡背景。視線仍受阻時可按 `Reveal pair` 暫時隱藏遮擋物，按 `Undo reveal` 恢復。樓層切面和透明度只影響顯示，批次量測仍涵蓋所選集合的所有樓層。若看到 `REVIEW` 或搜尋半徑內沒有候選，請先依[展示操作手冊的量測步驟](docs/展示操作手冊.md#在-measure-精查合格與不合格配對)核對範圍與判定。
 
 **萬件驗證**　以下命令在本機產生一座 10 層工廠、打亂物件編號並比對 1,000 筆預期違規。啟動視窗後可核對[清單分頁](docs/fig/plant-list.png)和[精密量測](docs/fig/plant-gap.png)。執行細節和限制見[手冊 §4.10](docs/展示操作手冊.md)。
 
@@ -64,7 +69,7 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 
 **從清單逐筆調整**　`3 Inspect` → `11 design errors` 列出 12 筆。選機台 #13626 與推車 #13833，按 `Edit B  #13833`，用 XYZ 把手拖曳或在 Y 欄輸入 `1600`（mm）後套用。預覽全廠 12 → 10 後按 `Commit layout` → `Review list`。機台與工作區兩筆會一起消失。遇到受限管組，按 `Preview restore` 核對設計圖和實測間隙，再決定提交或取消。其餘操作和範例位移見[手冊 §4.9](docs/展示操作手冊.md)。
 
-**單獨試樓梯換位**　在 `3 Inspect` 按 `11 design errors` 載入初始案例。若已有修改，按 `Reload errors` 會重置進度，想保留請直接查詢。按 `Equipment x building`，點唯一一筆違規，再按 `Edit B  #13692`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
+**單獨試樓梯換位**　在 `3 Inspect` 按 `11 design errors` 載入初始案例。若已有修改，按 `Reload errors` 會重置進度，想保留請直接查詢。按 `Equipment x building`，點唯一一筆違規，再按 `Edit B  #13692`。在 `Offset (mm)` 的 X 欄填 `1000`，Y、Z 保持 0，按 `Apply preview`，機台仍撞到樓梯。將 X 改為 `4000` 再預覽，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
 
 ## 驗證三個情境
 

@@ -58,7 +58,7 @@ class Workflow:
         if self.mode == "Measure" and not self._column:
             if None in self.measure_picks.values():
                 self.measure_side = "a" if self.measure_picks["a"] is None else "b"
-        self._selection_labels()
+        self.refresh_view()
 
     def _selection_labels(self):
         for key, i in self.measure_picks.items():
@@ -79,7 +79,8 @@ class Workflow:
         elif None not in self.measure_picks.values():
             hint = "Choose two different objects in this plant."
         else:
-            hint = f"Choose object {self.measure_side.upper()} below to continue."
+            hint = ("Choose A below or pick in the viewport." if self.measure_side == "a" else
+                    "Choose B, pick it, or find nearest.")
         self.measure_hint.text = hint
         self.tools.update_selection()
         self.paint_picks()
@@ -113,6 +114,7 @@ class Workflow:
         self.overlay.picks(marks)
 
     def choose_side(self, side):
+        self.measure_ui.stop_pick()
         self._restore_plant()
         self.measure_side = side
         self.tools.finder.collapsed = False
@@ -133,6 +135,7 @@ class Workflow:
             self._mode("Measure")
         elif self._column:
             self._restore_plant()
+        self.measure_ui.stop_pick()
         self.measure_side = other
         picks = dict(self.measure_picks)
         picks[side] = i
@@ -149,12 +152,15 @@ class Workflow:
         self.advanced_ids.collapsed = True
 
     def swap_pair(self):
+        self.measure_ui.stop_pick()
         if self.pair_ready:
             self._restore_plant()
             self._set_pair(self.measure_picks["b"], self.measure_picks["a"])
 
     def refresh_view(self):
         self.floor_controls.refresh()
+        background = self.measure_ui.sync()
+        self.batch.refresh()
         self.return_view.visible = self.located_id is not None
         r = self.selected_row
         if self._column:
@@ -166,7 +172,7 @@ class Workflow:
             elif self._locator_mode == "cut":
                 text += f" / Temporary cut at {self.view.cut_height:.8g} m"
         elif self._detail and r:
-            mode = "Overlap only" if self._only else "Isolated" if self._isolate else "Context"
+            mode = "Overlap only" if self._only else background.title()
             floors = [floor_label(self.demo.scenario.model, r.get(k)) for k in ("floor_a", "floor_b")]
             text = f"{mode} / {r['pose_kind']} / A {floors[0]} / B {floors[1]}"
         elif self.placing:
@@ -176,6 +182,10 @@ class Workflow:
         if (not self._column and not (self._detail and (self._only or self._isolate))
                 and not (self.located_id is not None and self._locator_mode != "context")):
             text += " / " + self.floor_controls.label
+        if self.mode == "Measure" and not self._detail and background != "context":
+            text += " / " + background.title()
+        if self.view.reveal is not None:
+            text += f" / Reveal below {self.view.reveal[0]:.6g} m + front cut"
         self.view_status.text = text
         self.view_status.tooltip = text
         self._selection_labels()
@@ -186,6 +196,7 @@ class Workflow:
         if self.placing and self.frame:
             self.alert.text = "Finish or cancel the preview before locating another object."
             return
+        self.measure_ui.stop_pick()
         if self.located_id is None:
             self._leave_detail(restore=True)
             self._locator_camera = self.camera_pose()
@@ -212,6 +223,7 @@ class Workflow:
         self.refresh_view()
 
     def set_cut(self, z):
+        self.measure_ui.stop_pick()
         self.return_from_locator()
         self.view.cut_above(z)
         self.refresh_view()

@@ -53,7 +53,7 @@ parser.add_argument(
     help="run the scripted check, save screenshots to DIR, exit",
 )
 parser.add_argument("--check-workflow", action="store_true",
-                    help="Run the view and selection checks without a window or pointer input.")
+                    help="Run headless checks with Kit-local input events and no desktop cursor.")
 parser.add_argument("--kit-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if args.check_workflow:
@@ -117,6 +117,7 @@ import fabclash as fc  # noqa: E402
 import panel  # noqa: E402
 import catalog  # noqa: E402
 import presentation as present  # noqa: E402
+from framing import gap_frame  # noqa: E402
 import inspection  # noqa: E402
 import repairs  # noqa: E402
 import motion  # noqa: E402
@@ -266,6 +267,8 @@ class App(Workflow):
         sc = self.demo.scenario
         name = sc.name
         key = building_key(self.demo)
+        self.measure_ui.reset()
+        self.batch.invalidate()
         keep_view = (not reselect and not self._column and key is not None
                      and key == self._building and mode == "Inspect" and not self.placing)
         if self.located_id is not None:
@@ -298,6 +301,7 @@ class App(Workflow):
             self._last_pages.clear()
             self._last_edit = "Move"
             self.tools.reset()
+            self.batch.reset()
             self.column_example.collapsed = True
             if not keep_view:
                 self.volumes.model.set_value(sc.external)
@@ -354,6 +358,10 @@ class App(Workflow):
             self.show_outside()
 
     def _mode(self, name):
+        self.measure_ui.stop_pick()
+        if name != "Measure" and self.mode == "Measure":
+            self.view.clear_background()
+            self.batch.invalidate()
         sc = self.demo.scenario
         self.view.editing_subject(name in ("Move", "Layout"))
         panel.mode(self, name)
@@ -364,6 +372,7 @@ class App(Workflow):
             self.scenario_label.text += f", {len(self.demo.members())} of them move"
         if name == "Layout":
             self.scenario_label.text = f"Layout   /   {sc.title}   /   Path not checked. Support area not verified."
+        self.scenario_label.tooltip = self.scenario_label.text
         self.rev_badge.text = f"REV  {self.demo.revision}   "
         self.offset_label.text = f"Home offset (mm)   /   {sc.name}   /   {len(sc.subject)} linked"
         self.alert.text = self.backend_error
@@ -467,6 +476,7 @@ class App(Workflow):
         if not self._detail:
             return
         self._detail = False
+        self.measure_ui.stop_pick()
         self.selected_row = self._poses = None
         self.compare_button.enabled = False
         self.view.clear_inspection()
@@ -568,7 +578,7 @@ class App(Workflow):
         self._camera(place, middle, focal=self._aperture * distance / width)
 
     def _camera(self, eye, target, focal=None):
-        """Aim the viewport camera.  ``focal`` is for the drag view; every other view uses the lens it started with."""
+        """Aim the viewport camera. Drag and gap views can request a different focal length."""
         # The viewport camera lives in the session layer, which outranks the layer the plant is written to.
         with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
             self._lens.Set(float(self._focal if focal is None else focal))
@@ -866,8 +876,9 @@ class App(Workflow):
         self.view.set_look("stop", None)
         self.view.clear_inspection()
         self.selected_row = self._poses = None
+        self.measure_ui.stop_pick()
         self._detail = True
-        self._isolate, self._show_overlap, self._only = True, True, False
+        self._show_overlap, self._only = True, False
         self._region = 0
         try:
             self._poses, self.selected_row = inspection.selected(sn, row)
@@ -892,10 +903,7 @@ class App(Workflow):
             return
         has_mesh = bool(r.get("intersection_mesh") and r["complete"])
         self.view.inspection(self._poses, r, show=self._show_overlap, only=self._only)
-        self.view.isolate(self._isolate)
         self.focus_button.enabled = present.camera_for(r) is not None
-        self.isolate_button.text = "Context" if self._isolate else "Isolate"
-        self.isolate_button.enabled = not self._only and not self._column
         self.only_button.text = "Show pair" if self._only else "Overlap only"
         self.show_button.text = "Hide overlap" if self._show_overlap else "Show overlap"
         self.show_button.enabled = self.only_button.enabled = has_mesh
@@ -918,13 +926,14 @@ class App(Workflow):
                                     f"{present.volume(part['overlap_m3'])}")
         elif r.get("pa_m") is not None and r.get("surface_gap_m") is not None:
             color = (.24, .93, .56) if r["verdict"] == "CLEAR" else (1., .73, .19)
-            gap = f"{r['surface_gap_m'] * 1000:.3f} mm"
+            gap = present.display_gap(r["surface_gap_m"])
             if r.get("shortfall_m"):
-                gap += f"   SHORT {r['shortfall_m'] * 1000:.3f} mm"
+                gap += "   SHORT " + present.display_gap(r["shortfall_m"])
             if r["point_kind"] == "contact":
                 self.overlay.marker(r["pa_m"], gap)
             else:
-                self.overlay.measure(r["pa_m"], r["pb_m"], gap, color)
+                self.overlay.measure(r["pa_m"], r["pb_m"], gap, color,
+                                     endpoints=self.mode == "Measure", tiny=0 < r["surface_gap_m"] < .001)
 
     def _outside_pair(self, row, side):
         """Look from the selected side so the larger object cannot fill the view."""
@@ -941,6 +950,16 @@ class App(Workflow):
         r = self.selected_row
         if not r:
             return
+        if (self.mode == "Measure" and r.get("complete") and r.get("surface_gap_m")
+                and r.get("pa_m") is not None and r.get("pb_m") is not None and not r.get("regions")):
+            width, height = self.viewport.resolution
+            frame = gap_frame(self.view.model, self._poses, r["pa_m"], r["pb_m"],
+                              aspect=width/max(1, height), fov_ratio=self._aperture/self._focal,
+                              previous=self.camera_pose()[0], close=close, view=self.view)
+            if frame is not None:
+                eye, target, zoom = frame
+                self._camera(eye, target, focal=self._focal * zoom)
+                return
         if not close and not self._column and not self._only:
             eye, target = self.frame_plant(poses=self._poses)
             # A tiny feature on a large body disappears at a whole-pair fit.
@@ -975,8 +994,7 @@ class App(Workflow):
         self._camera(center + ray * distance / np.linalg.norm(ray), center)
 
     def isolate(self):
-        self._isolate = not self._isolate
-        self._paint_selection()
+        self.measure_ui.set_mode("context" if self._isolate else "isolate")
 
     def toggle_intersection(self):
         self._only, self._show_overlap = False, not self._show_overlap
@@ -1011,6 +1029,7 @@ class App(Workflow):
         self._column = True
         self.view.load(sc)
         self.scenario_label.text = "Standalone column test    /    Plant unchanged"
+        self.scenario_label.tooltip = self.scenario_label.text
         self.picture_label.text = "FP64 gap, in metres. The drawing cannot resolve a micrometre."
         self._inspect(sn, row)
 
@@ -1918,9 +1937,12 @@ def main():
             return
         log("ready")
         while kit.is_running():
+            app.batch.step()
             kit.update()
     finally:
         app.inputs.keys.close()
+        app.measure_ui.picker.close()
+        app.view.clear_background()
 
 
 if __name__ == "__main__":

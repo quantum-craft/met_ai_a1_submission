@@ -16,6 +16,13 @@ def xyz(p):
     return " / ".join(f"{v:.6f}" for v in p) if p is not None else "unavailable"
 
 
+def display_gap(metres, *, signed=False):
+    """Keep sub-micrometre magnitudes distinct from a displayed zero."""
+    if 0 < abs(metres) < 1.e-6:
+        return f"{metres*1e6:+.4g} um" if signed else f"{metres*1e6:.4g} um"
+    return f"{metres*1000:+.3f} mm" if signed else f"{metres*1000:.3f} mm"
+
+
 def volume(v):
     if v is None:
         return "unresolved"
@@ -194,9 +201,8 @@ def evidence_card(r, index=0):
         card.update(metric=volume(r["overlap_m3"]), metric_label=f"Total {kind} overlap",
                     secondary=f"Region {index+1} of {len(regions)}    {volume(part['overlap_m3'])}")
     elif r.get("surface_gap_m") is not None:
-        gap = r["surface_gap_m"] * 1000
         contact = r["point_kind"] == "contact"
-        card.update(metric=f"{gap:.3f} mm" if gap == 0 or gap >= .001 else f"{gap*1000:.4g} um",
+        card.update(metric=display_gap(r["surface_gap_m"]),
                     metric_label="Contact gap" if contact else "Measured gap")
         required, margin = r.get("required_m"), r.get("margin_m")
         if required is not None:
