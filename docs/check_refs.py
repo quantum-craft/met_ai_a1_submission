@@ -1,4 +1,4 @@
-r"""Check local references in the README, main report and docs/*.md.
+r"""Check local references in the README and Markdown files under docs/.
 
 Check local files and #L anchors. Python symbols use definition locations and
 optional owner names. C++ names are checked as tokens. Comment links have no
@@ -81,8 +81,13 @@ def check(document: str) -> tuple[int, list[str]]:
 def main() -> int:
     total, problems = 0, []
     root = os.path.dirname(HERE)
-    documents = [os.path.join(root, name) for name in ("README.md", "實作報告.md")]
-    documents.extend(os.path.join(HERE, name) for name in sorted(os.listdir(HERE)) if name.endswith(".md"))
+    report = os.path.join(HERE, "實作報告.md")
+    documents = [os.path.join(root, "README.md"), report]
+    for directory, _, files in os.walk(HERE):
+        for name in sorted(files):
+            path = os.path.join(directory, name)
+            if name.endswith(".md") and path != report:
+                documents.append(path)
     for path in documents:
         if not os.path.isfile(path):
             problems.append(f"{os.path.basename(path)}: required document missing")
