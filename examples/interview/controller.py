@@ -8,9 +8,8 @@ the demo honest live here, where they can be tested without a window:
   display.  (USD stores instance positions in single precision: on the 160 m plant
   that is up to 7.5 micrometres off, more than the engine's 1 micrometre contact
   tolerance.)
-* An offset is always measured from the scenario's home pose, never from wherever
-  the subject happens to be.  The same number therefore means the same target no
-  matter what was committed before.
+* Offsets stay relative to the home pose captured at open or explicit selection.
+  Switching subjects rebases once on the committed state and changes the epoch.
 * Every change goes through ``fabclash.Editor``. Move requires path clearance.
   Layout checks a design endpoint only; it cannot certify a physical move.
 * Each scenario is a plant of its own, built from scratch by ``open``.  Object ids
@@ -32,6 +31,7 @@ import numpy as np
 
 import fabclash as fc
 from fabclash import fab, shapes
+import repairs
 
 MM = 1000.0
 XYZ = tuple[float, float, float]
@@ -170,7 +170,7 @@ class Scenario:
     subject: list  # ids that move together; every one is the root of its own assembly
     axis: np.ndarray  # unit vector of the slider, world frame
     expected: list = field(default_factory=list)  # the planted violations, if any
-    home: dict = field(default_factory=dict)  # id -> 4x4 pose at the time of open()
+    home: dict = field(default_factory=dict)  # id -> 4x4 pose when selected
     editor: fc.Editor | None = None  # the only writer
     reference: fc.Scene | None = (
         None  # protected copy for whole-plant checks and what-ifs
@@ -262,7 +262,9 @@ class Demo:
         scene = sc.model.build()
         # The synthetic assets are assembled from overlapping closed parts, which the
         # editor's strict solid check refuses.  The demo says so on screen.
-        sc.editor = fc.Editor(scene, supports=sc.supports, strict_assets=(name == "review"))
+        designs = repairs.pipe_designs(sc.model, self._base) if name == "injected" else None
+        sc.editor = fc.Editor(scene, supports=sc.supports, strict_assets=(name == "review"),
+                              assembly_designs=designs)
         sc.reference = sc.editor.snapshot()
         sc.reference.check_all()
         for i in sc.subject:
@@ -281,15 +283,20 @@ class Demo:
         sc = self.scenario
         if sc.name != "injected" or sc.subject:
             raise ValueError("select the stair machine once, on the unedited injected plant")
-        # Only this independent root was displaced by the injection. Its lines
-        # and access area stayed at the design site. Preserve the injected yaw.
-        machine = 13692
-        if sc.editor.owner(machine) != machine:
-            raise RuntimeError("expected an independent machine root")
-        sc.home[machine] = sc.editor.transform(machine).copy()
-        sc.subject = [machine]
-        # Replaying a command issued before selection must not act on this root.
-        self._epoch += 1
+        self._select((13692,))
+
+    def select_conflict(self, row, body):
+        """Select a live, movable side of a committed plant finding for Layout."""
+        pick = repairs.for_body(self, row, body, "move")
+        self._select(pick.roots)
+
+    def _select(self, roots):
+        sc = self.scenario
+        if not roots or any(sc.editor.owner(i) != i for i in roots):
+            raise ValueError("expected assembly roots")
+        sc.home = {i: sc.editor.transform(i).copy() for i in roots}
+        sc.subject = list(roots)
+        self._epoch += 1  # invalidate even an old preview at this same revision
 
     @property
     def epoch(self) -> int:
@@ -315,7 +322,7 @@ class Demo:
         return tuple(i for root in sc.subject for i in sc.editor.assembly_members(root))
 
     def home_xyz_mm(self) -> XYZ:
-        """Absolute world position of the primary root at scenario creation."""
+        """World position of the primary root when selected."""
         sc = self.scenario
         return xyz_mm(sc.home[sc.subject[0]][:3, 3] * MM) if sc.subject else (0., 0., 0.)
 

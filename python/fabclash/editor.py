@@ -11,14 +11,15 @@ needs on top of it:
   and does nothing.
 * **Rigid assemblies move together.**  Objects that share a nonzero group form one
   assembly.  Its first live id is its root; targets are given for roots only and the
-  other members follow rigidly.
+  other members follow rigidly. A separate design restoration can replace all poses
+  of a misassembled group from a trusted reference registered at construction.
 * **Margins are protected.**  The private copy is made with ``protect_margins=True``:
   an object's own clearance also holds against partners it is allowed to touch, unless
   that exact pair was exempted by name.
 
 Results are dicts with ``status`` and ``revision``:
 
-    CLEAR     preview: path and start pose are fine (``sweep`` holds the details)
+    CLEAR     preview: move passed the sweep or restoration passed the endpoint check
     ACCEPTED  commit: done; ``clashes`` is the plant-wide count afterwards
     BLOCKED   refused; ``sweep`` (path or start pose), ``reason="endpoint"`` with
               ``pairs``, or ``reason="support"``
@@ -108,11 +109,18 @@ class Editor:
     ``strict_assets`` refuses any asset that is not a clean closed solid.  Turn it off
     only for data known to be built from overlapping closed parts.
 
+    ``assembly_designs`` optionally registers trusted absolute placements by root
+    and member ID. The loader vouches for mesh identity and internal connections,
+    since members of the same group are excluded from collision checks. The editor
+    validates membership and translations, then checks the external surroundings
+    at each restoration. No edit command accepts individual member placements.
+
     Thread-safe: every public method takes one lock, so commands are serialised.
     """
 
     def __init__(self, scene: Scene, options: Options | None = None, *,
-                 supports: Iterable[tuple[int, int]] = (), strict_assets: bool = True):
+                 supports: Iterable[tuple[int, int]] = (), strict_assets: bool = True,
+                 assembly_designs: Mapping[int, Mapping[int, np.ndarray]] | None = None):
         self._lock = RLock()
         self._epoch = next(_EPOCHS)
         self._revision = 0
@@ -139,6 +147,7 @@ class Editor:
             self._root[i] = root
             self._groups.setdefault(root, []).append(i)
 
+        self._designs = self._copy_designs({} if assembly_designs is None else assembly_designs)
         self._supports = tuple((index(a), index(b)) for a, b in supports)
         self._support_policies: dict[tuple[int, int], Policy | None] = {}
         for a, b in self._supports:
@@ -366,28 +375,89 @@ class Editor:
                 return self._result("STALE", path_checked=False)
             if any(isinstance(i, (bool, np.bool_)) for i in targets):
                 raise TypeError("expected integer root IDs")
-            goals = self._expand(targets)
-            if not self._support_ok(goals):
-                return self._result("BLOCKED", reason="support", path_checked=False)
-            ids = np.array(list(goals), dtype=np.uint32)
-            poses = np.stack(list(goals.values()))
-            # A disappearing Unknown is not evidence that a clash was resolved.
-            resolved = sum(status != _UNKNOWN and (a in goals or b in goals)
-                           for (a, b), status in _pairs(self._scene.clashes()).items())
-            result = self._commit_endpoint(goals, ids, poses, resolved=resolved)
-            result["path_checked"] = False
-            return result
+            return self._layout_endpoint(self._expand(targets), commit=True)
 
-    def _commit_endpoint(self, goals, ids, poses, *, resolved: int) -> dict:
-        """Both commands hold the writer lock and have checked named supports."""
-        # Detach before mutation. A failed replay, exception or bad endpoint
-        # cannot contaminate either the live scene or a retry.
-        trial, pending = self._spare, self._pending
-        self._spare, self._pending = None, None
-        if trial is None:
+    def _copy_designs(self, designs):
+        if not isinstance(designs, Mapping):
+            raise TypeError("assembly_designs must map roots to member placements")
+        result = {}
+        for key, members in designs.items():
+            root = _integer_id(key)
+            group = self._groups.get(root, ())
+            if len(group) < 2 or not isinstance(members, Mapping):
+                raise ValueError("expected a live multi-member assembly root and its placements")
+            if {_integer_id(i) for i in members} != set(group):
+                raise ValueError("design must contain exactly the live members of the assembly")
+            result[root] = {}
+            for i in group:
+                pose = np.asarray(members[i])
+                if pose.shape != (4, 4) or pose.dtype.kind not in "iuf":
+                    raise ValueError("expected a real 4x4 design pose")
+                pose = pose.astype(float, copy=True)
+                if not np.isfinite(pose).all() or not np.array_equal(pose[3], [0, 0, 0, 1]):
+                    raise ValueError("expected a finite homogeneous design pose")
+                if not np.array_equal(pose[:3, :3], self._scene.transform(i)[:3, :3]):
+                    raise ValueError("assembly design supports translation only")
+                result[root][i] = pose
+        return result
+
+    def assembly_design(self, root: int) -> dict[int, np.ndarray]:
+        """Detached reference for displaying a registered repair."""
+        with self._lock:
+            design = self._designs.get(_integer_id(root))
+            if design is None:
+                raise ValueError("no design registered for this assembly root")
+            return {i: pose.copy() for i, pose in design.items()}
+
+    def restore_assembly(self, expected: int, root: int, *, commit: bool = False) -> dict:
+        """Preview or apply a complete trusted design. No transport approval.
+
+        A rigid translation cannot correct a displaced segment within a pipe run.
+        This command takes only the root, rechecking every member against the
+        current plant even when some of their absolute poses already match.
+        """
+        with self._lock:
+            if not isinstance(commit, bool):
+                raise TypeError("commit must be a boolean")
+            if _integer_id(expected) != self._revision:
+                return self._result("STALE", path_checked=False)
+            goals = self.assembly_design(root)
+            changed = False
+            for i, pose in goals.items():
+                current = self._scene.transform(i)
+                if not np.array_equal(current[:3, :3], pose[:3, :3]):
+                    return self._result("BLOCKED", reason="orientation", path_checked=False)
+                changed |= not np.array_equal(current, pose)
+            if not changed:
+                return self._result("BLOCKED", reason="unchanged", path_checked=False)
+            return self._layout_endpoint(goals, commit=commit)
+
+    def _layout_endpoint(self, goals, *, commit: bool) -> dict:
+        if not self._support_ok(goals):
+            return self._result("BLOCKED", reason="support", path_checked=False)
+        ids = np.array(list(goals), dtype=np.uint32)
+        poses = np.stack(list(goals.values()))
+        # A disappearing Unknown is not evidence that a clash was resolved.
+        resolved = sum(status != _UNKNOWN and (a in goals or b in goals)
+                       for (a, b), status in _pairs(self._scene.clashes()).items())
+        result = self._commit_endpoint(goals, ids, poses, resolved=resolved, commit=commit)
+        result["path_checked"] = False
+        return result
+
+    def _commit_endpoint(self, goals, ids, poses, *, resolved: int, commit: bool = True) -> dict:
+        """Callers hold the writer lock and have checked named supports."""
+        if not commit:
+            # A preview must not consume the spare or its pending replay.
             trial = self._scene.fork()
-        elif pending is not None:
-            trial.move(*pending, self._opts, rigid_group=False)
+        else:
+            # Detach before mutation. A failed replay, exception or bad endpoint
+            # cannot contaminate either the live scene or a retry.
+            trial, pending = self._spare, self._pending
+            self._spare, self._pending = None, None
+            if trial is None:
+                trial = self._scene.fork()
+            elif pending is not None:
+                trial.move(*pending, self._opts, rigid_group=False)
         stats = trial.move(ids, poses, self._opts, rigid_group=False)
         # General move re-evaluates every affected pair, including mover/mover.
         # Its hit count is local to this command, unlike the plant-wide list.
@@ -396,6 +466,8 @@ class Editor:
             failed = [(a, b) for a, b in remaining if a in goals or b in goals]
             unknown = any(remaining[pair] == _UNKNOWN for pair in failed)
             return self._result("REVIEW" if unknown else "BLOCKED", reason="endpoint", pairs=failed)
+        if not commit:
+            return self._result("CLEAR", resolved=resolved, clashes=trial.num_clashes)
         # The old live scene becomes the spare, one command behind.
         self._scene, self._spare, self._pending = trial, self._scene, (ids, poses)
         self._revision += 1
@@ -405,6 +477,12 @@ class Editor:
         """Independent copy of the committed poses and rules for read-only diagnostics."""
         with self._lock:
             return self._scene.fork()
+
+
+def _integer_id(key):
+    if isinstance(key, (bool, np.bool_)):
+        raise TypeError("expected an integer ID or revision")
+    return index(key)
 
 
 def _expand_assemblies(scene, groups, targets):

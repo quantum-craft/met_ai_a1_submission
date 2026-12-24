@@ -15,6 +15,7 @@ SHOTS = """
 20_stairs 21_overlap_only 22_alternative 23_gap 24_column_short
 25_column_clear 26_drag_detail 27_column_equal 28_riser
 30_xyz_handles 31_xy_drag 32_world_xyz 33_z_review 34_pipe_xyz 39_layout
+40_edit_pair 41_cart 42_restore 43_repaired
 """.split()
 
 
@@ -22,7 +23,7 @@ def validate(out: Path, code: int) -> None:
     log = (out / "run.log").read_text(encoding="utf-8", errors="replace")
     failures = ("FAILED", "Traceback (", "ERROR_OUT_OF_DEVICE_MEMORY", "Out of GPU memory", "Rendering failed.",
                 "NGX CreateFeature failed", "vkAllocateMemory failed", "Texture creation failed for the device")
-    done = ("[app] MOVE CHECKS OK", "[app] WORKSPACE CHECKS OK", "[app] LAYOUT CHECKS OK",
+    done = ("[app] REPAIR CHECKS OK", "[app] MOVE CHECKS OK", "[app] WORKSPACE CHECKS OK", "[app] LAYOUT CHECKS OK",
             "[app] SELFTEST STEPS OK")
     if code or any(log.splitlines().count(m) != 1 for m in done) or any(m in log for m in failures):
         raise ValueError(f"Kit exit {code}. Check {out / 'run.log'}")

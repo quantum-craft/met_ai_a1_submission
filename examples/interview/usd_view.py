@@ -20,6 +20,8 @@ How the plant is drawn
     * The objects the slider moves are taken out of the instancer (``invisibleIds``) and
       drawn as ordinary prims with a double-precision transform, up to three times:
       where they are committed, at the requested target, and where the path was stopped.
+      Accepted placements also update the hidden instances so that changing the
+      selection returns the previous subject to the plant at its committed position.
     * A pair picked from a report is drawn in translucent blue and gold. Its
       measured intersection is an independent red mesh, never an input asset.
     * Hiding storeys is a display filter.  The engine always checks the whole plant.
@@ -65,6 +67,20 @@ def _gf(pose: np.ndarray) -> Gf.Matrix4d:
     return Gf.Matrix4d(pose.T.tolist())
 
 
+def _placement_data(model, ids, poses):
+    """Instancer translations, their rounding errors and world boxes at the supplied poses."""
+    xyz = poses[:, :3, 3]
+    positions = np.ascontiguousarray(xyz, dtype=np.float32)
+    errors = np.linalg.norm(positions.astype(float) - xyz, axis=1)
+    # Same box construction as FabModel.world_box, using the editor's poses.
+    lo = np.array([model.mesh_lo[model.mesh[i]] for i in ids])
+    hi = np.array([model.mesh_hi[model.mesh[i]] for i in ids])
+    rotation = poses[:, :3, :3]
+    center = xyz + np.einsum("nij,nj->ni", rotation, .5 * (lo + hi))
+    radius = np.einsum("nij,nj->ni", np.abs(rotation), .5 * (hi - lo))
+    return positions, errors, center - radius, center + radius
+
+
 class PlantView:
     """The USD side: prototypes, the instancer and the few individually drawn objects."""
 
@@ -95,20 +111,17 @@ class PlantView:
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.Xform.Define(stage, "/World")
-        members = {i for root in scenario.subject for i in scenario.editor.assembly_members(root)}
-        self.model, self._ops, self._subject, self._pair, self._cut = m, {}, members, set(), None
-        self._alternative.clear()
-        self._only = False
+        self.model, self._ops = m, {}
         self._looks.clear()
-        self._isolated = False
-        boxes = np.array([m.world_box(i) for i in range(len(m))], dtype=float)  # (objects, 2, 3)
-        self._box_lo, self._box_hi = boxes[:, 0], boxes[:, 1]
-        self._low_z = self._box_lo[:, 2]
         self._materials = {name: self._material(name, rgb) for name, rgb in {**CLASS_COLOR, **ROLE_COLOR}.items()}
 
         self._instancer = UsdGeom.PointInstancer.Define(stage, "/World/Plant")
-        poses = np.stack(m.xf)
         n = len(m)
+        # The model retains the input placements. Only the standalone column
+        # has no editor, so it can use those placements directly.
+        editor = scenario.editor
+        poses = (np.stack([editor.transform(i) for i in range(n)])
+                 if editor is not None else np.stack(m.xf))
         rotation = poses[:, :3, :3]
         turned = np.abs(rotation - np.eye(3)).max(axis=(1, 2)) > 1e-12
         prototype = {}  # (asset, rotation or None) -> index in the instancer
@@ -124,23 +137,65 @@ class PlantView:
                 rounding = max(rounding, off)
                 targets.append(mesh.GetPath())
             proto_index[i] = prototype[key]
-        positions = np.ascontiguousarray(poses[:, :3, 3], dtype=np.float32)
+        self._rotations = rotation.copy()
+        self._positions, self._errors, self._box_lo, self._box_hi = _placement_data(m, range(n), poses)
+        self._low_z = self._box_lo[:, 2]
         self._instancer.GetPrototypesRel().SetTargets(targets)
         self._instancer.CreateProtoIndicesAttr(Vt.IntArray.FromNumpy(proto_index))
         self._instancer.CreateIdsAttr(Vt.Int64Array.FromNumpy(np.arange(n, dtype=np.int64)))
-        self._instancer.CreatePositionsAttr(Vt.Vec3fArray.FromNumpy(positions))
+        self._instancer.CreatePositionsAttr(Vt.Vec3fArray.FromNumpy(self._positions))
         # Kit 6.2 Fabric can try to read a missing orientation or scale array
         # as an invalid data source. Identity factors keep the baked rotation.
         self._instancer.CreateOrientationsAttr(Vt.QuathArray([Gf.Quath(1)] * n))
         self._instancer.CreateScalesAttr(Vt.Vec3fArray([Gf.Vec3f(1)] * n))
         self.prototypes = len(prototype)
-        self.display_error_mm = float(np.linalg.norm(positions.astype(float) - poses[:, :3, 3], axis=1).max() + rounding) * 1000.0
+        self._vertex_error = rounding
+        self.display_error_mm = float(self._errors.max() + rounding) * 1000.0
+        self.reselect(scenario)
 
+    def reselect(self, scenario) -> None:
+        """Replace just the edit overlays, preserving the committed plant and its prototypes."""
+        if scenario.model is not self.model:
+            self.load(scenario)
+            return
+        self._reset_selection()
+        self._remove_group("alternative")
+        self._alternative.clear()
+        self._isolated = False
+        self._cut = None
+        editor = scenario.editor
+        self._subject = {i for root in scenario.subject for i in editor.assembly_members(root)}
+        poses = {i: editor.transform(i) for i in self._subject}
         for group, look in (("committed", "committed"), ("target", "clear"), ("stop", "stop")):
-            UsdGeom.Xform.Define(stage, f"/World/{group}")
-            for i in self._subject:
-                self._single(group, i, look)
+            self._remove_group(group)
+            UsdGeom.Xform.Define(self.stage, f"/World/{group}")
+            for i, pose in poses.items():
+                self._single(group, i, look, pose)
             self.set_look(group, look if group == "committed" else None)
+        self._apply_visibility()
+
+    def refresh_placements(self, scenario, ids) -> None:
+        """Mirror all members of an accepted edit. Never called for drag previews."""
+        if scenario.model is not self.model:
+            self.load(scenario)
+            return
+        ids = list(ids)
+        if not ids:
+            return
+        poses = np.stack([scenario.editor.transform(i) for i in ids])
+        if not np.array_equal(poses[:, :3, :3], self._rotations[ids]):
+            # Orientations are baked into prototype vertices. A future rotation
+            # command cannot be shown by changing the translations alone.
+            self.load(scenario)
+            return
+        pos, errors, lo, hi = _placement_data(self.model, ids, poses)
+        self._positions[ids], self._errors[ids] = pos, errors
+        self._box_lo[ids], self._box_hi[ids] = lo, hi
+        self.display_error_mm = float(self._errors.max() + self._vertex_error) * 1000.0
+        # USD authors the positions array as one attribute. Only the ids above
+        # require new transforms and bounds, even for a multi-assembly edit.
+        self._instancer.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(self._positions))
+        self.set_poses("committed", {i: pose for i, pose in zip(ids, poses) if i in self._subject})
         self._apply_visibility()
 
     def _material(self, name: str, rgb) -> UsdShade.Material:
@@ -177,11 +232,11 @@ class PlantView:
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(self._materials[look])
         return mesh, float(np.linalg.norm(stored.astype(float) - vertices, axis=1).max())
 
-    def _single(self, group: str, i: int, look: str, pose=None) -> None:
+    def _single(self, group: str, i: int, look: str, pose) -> None:
         m = self.model
         mesh, _ = self._mesh(f"/World/{group}/o{i}", m.mesh_names[m.mesh[i]], look)
         self._ops[group, i] = mesh.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
-        self._ops[group, i].Set(_gf(m.xf[i] if pose is None else pose))
+        self._ops[group, i].Set(_gf(pose))
 
     # -- updating
     def set_poses(self, group: str, poses: dict) -> None:
@@ -203,6 +258,7 @@ class PlantView:
 
     def _remove_group(self, group):
         path = f"/World/{group}"
+        self._looks.pop(group, None)
         self._ops = {k: v for k, v in self._ops.items() if k[0] != group}
         if self.stage.GetPrimAtPath(path):
             self.stage.RemovePrim(path)

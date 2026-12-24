@@ -154,9 +154,9 @@ class MoveControls:
         mm = self.rail_value()
         if mm is None:
             self.handles = True
-        a.rail_button.enabled = a.slider.visible = a.slider.enabled = mm is not None
-        a.off_rail_label.visible = mm is None
-        if mm is not None:
+        a.rail_button.enabled = a.slider.visible = a.slider.enabled = mm is not None and not a.free_edit
+        a.off_rail_label.visible = mm is None and not a.free_edit
+        if mm is not None and not a.free_edit:
             if not a._editing:
                 a._set_slider(mm)
             a.overlay.handle(mm / 1000, f"{mm:.3f} mm")
@@ -178,7 +178,8 @@ class MoveControls:
         self.gizmo.refresh(*self.geometry(), locked=self.coords.lock, selected=self.handles)
         sc = a.demo.scenario
         drag = f"   /   {self.axis} drag" if self.axis else ""
-        a.offset_label.text = f"#{sc.subject[0]}    {len(a.demo.members())} linked    /    Rail presets (mm){drag}"
+        label = "Rail presets" if a.preset_buttons.visible else "XYZ offset"
+        a.offset_label.text = f"#{sc.subject[0]}    {len(a.demo.members())} linked    /    {label} (mm){drag}"
 
     def select(self):
         a = self.app
@@ -208,7 +209,8 @@ class MoveControls:
         elif a.placing:
             center, _, _, length = self.geometry()
             a.view.cut_above(a.primary_box[1][2] + 1. + self.coords.mm[2] / 1000)
-            a._camera(center + np.array([1.2, -1.8, 1.35]) * length, center)
+            eye = a.edit_eye if a.edit_eye is not None else np.array([1.2, -1.8, 1.35])
+            a._camera(center + eye * length * (1.45 if a.free_edit else 1.), center)
 
     def begin(self, axis):
         if (self.dirty or self.keys.held or self.app._editing or self.app.overlay.dragging

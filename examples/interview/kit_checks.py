@@ -171,6 +171,83 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     print("[app] WORKSPACE CHECKS OK", flush=True)
 
 
+def repair_checks(app, expect, shows, shot, frames, click, drive):
+    """Choose both sides, cancel a repair, then fix the live scene without resetting it."""
+    import omni.kit.ui_test as ui_test
+    from pxr import Gf
+
+    def project(point):
+        q = app.viewport.world_to_ndc.Transform(Gf.Vec3d(*map(float, point)))
+        frame = app.viewport_window.frame
+        return ui_test.Vec2(frame.screen_position_x + (q[0] + 1) * frame.computed_width / 2,
+                            frame.screen_position_y + (1 - q[1]) * frame.computed_height / 2)
+
+    app.open_scan("injected")
+    editor = app.demo.scenario.editor
+
+    def select(body):
+        k = next(i for i, r in enumerate(app.rows) if body in (r["a"], r["b"]))
+        app.show_row(k)
+        expect("live choices", app.actions.visible, True)
+        return app.edit_a if app.selected_row["a"] == body else app.fix_button
+
+    def displayed(i):
+        xyz = np.asarray(app.view._instancer.GetPositionsAttr().Get()[i], dtype=float)
+        np.testing.assert_allclose(xyz, app.demo.pose(i)[:3, 3], rtol=0., atol=1.1e-5)
+
+    click(select(13626))
+    expect("installed tool has services", (app.mode, len(app.demo.members())), ("Layout", 12))
+    click(app.return_list)
+    expect("selection alone never commits", (app.demo.revision, len(app.rows)), (0, 12))
+    order = (13833, 11682, 13620, 13625, 12579, 11698, 25484, 25485, 25483, 11735, 13692)
+    for k, body in enumerate(order):
+        button = select(body)
+        if k == 0:
+            shot("40_edit_pair")
+        click(button)
+        if body in (11682, 11698, 11735):
+            expect("preview is read only", (app.restore_button.visible, app.demo.revision), (True, k))
+            shows("pipe preview", app.layout_label, "15 pipe parts")
+            if body == 11682:
+                shot("42_restore")
+                click(app.original_button)
+                expect("cancel restore", (app.demo.revision, app.selected_row["b"]), (k, body))
+                click(app.fix_button)
+            click(app.restore_button)
+        else:
+            expect("edit selected side", (app.mode, app.demo.members()), ("Layout", (body,)))
+            expect("editable suggestion", app.try_example.visible, True)
+            if body == 13833:
+                frames(15)
+                start = app.inputs.gizmo.handle_position("Y")
+                drive(ui_test.emulate_mouse_drag_and_drop(project(start), project(start + [0., .15, 0.])))
+                frames(8)
+                delta = app.inputs.coords.mm[1]
+                expect("small cart drag still blocked", (120 < delta < 180, app.reply.status,
+                        app.commit_button.enabled), (True, "BLOCKED", False))
+                print(f"[app] cart drag {delta:.3f} mm BLOCKED", flush=True)
+            click(app.try_example)
+            expect("fresh preview", (app.commit_button.enabled, app.demo.revision), (True, k))
+            if body == 13833:
+                shows("cart resolves two", app.path_label, "12 -> 10")
+                shot("41_cart")
+            click(app.commit_button)
+            click(app.return_list)
+        expect("same editor", app.demo.scenario.editor is editor, True)
+        expect("progress", (app.mode, app.demo.revision, len(app.rows)), ("Inspect", k + 1, 10 - k))
+        for moved in order[:k + 1]:
+            displayed(moved)
+        if k == 2:
+            click(app.tabs["Measure"])
+            click(app.tabs["Inspect"])
+            expect("edits survived reload", len(app.rows), 8)
+            displayed(13833)
+            displayed(11682)
+    shows("last review", app.scan_status, "CLEAR", "0 violations")
+    shot("43_repaired")
+    print("[app] REPAIR CHECKS OK", flush=True)
+
+
 def layout_checks(app, expect, shows, shot, frames, click):
     """A clear endpoint can authorize a layout edit but never a physical move."""
     app.open("injected")

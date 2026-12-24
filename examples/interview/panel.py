@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import omni.ui as ui
 
 import presentation as p
+import repairs
 from coordinates import STEPS_UM
 
 ACTIVE = 0xFF875F18
@@ -58,6 +59,11 @@ def placement(app):
         app.rail_button = button("Rail", inputs.use_rail)
         app.xyz_button = button("XYZ  (W)", inputs.select)
         app.frame_button = button("Focus  (F)", inputs.focus)
+    app.repair_tools = strip(29)
+    with app.repair_tools:
+        app.try_example = button("Try example", app.try_placement)
+        app.return_list = button("Review list", lambda: app.switch_mode("Inspect"))
+        app.return_list.tooltip = "Discard any uncommitted preview and recheck the whole plant"
     app.offset_label = caption(color=p.CYAN, size=13)
     app.slider = ui.FloatSlider(min=0., max=1000., height=24, format="%.3f")
     app.slider.model.add_value_changed_fn(app._slider_moved)
@@ -163,6 +169,12 @@ def detail(app):
                     app.locations.append((ui.Label("", style={"font_size": 15}),
                                           ui.Label("", style={"font_size": 15})))
         app.note = caption(color=p.GOLD)
+    app.actions = ui.VStack(height=0, spacing=3)
+    with app.actions:
+        with strip(30):
+            app.edit_a = button("Edit A", lambda: app.repair_side(0))
+            app.fix_button = button("Edit B", lambda: app.repair_side(1))
+        app.repair_note = caption(color=p.CYAN, size=13)
     app.overlap_bar = strip()
     with app.overlap_bar:
         app.only_button = button("Overlap only", app.intersection_only)
@@ -171,8 +183,7 @@ def detail(app):
     app.compare_bar = strip(29)
     with app.compare_bar:
         app.compare_button = button("Compare layout", app.compare_layout)
-        app.fix_button = button("Edit layout", lambda: app.switch_mode("Layout"))
-        app.fix_button.tooltip = "Edit the stair machine at the current revision. Destination only."
+        app.compare_button.tooltip = "Read-only comparison with the original machine pose"
 
 
 def build(app):
@@ -212,7 +223,8 @@ def build(app):
                     with app.inspect_bar:
                         with strip():
                             button("As designed", lambda: app.open_scan("clean")).tooltip = "Reload clean example"
-                            button("11 design errors", lambda: app.open_scan("injected")).tooltip = "Reload injected example"
+                            app.inject_button = button("11 design errors", lambda: app.open_scan("injected"))
+                            app.inject_button.tooltip = "Reload injected example. Discards current edits."
                         with strip(30):
                             app.scan_all = button("Check whole plant", app.check_plant)
                             app.scan_building = button("Equipment x building", lambda: app.check_plant("equipment_structure"))
@@ -242,7 +254,10 @@ def build(app):
                             app.scan_stats = caption(color=p.CYAN)
                             app.scan_note = caption(color=p.GOLD, size=13)
                     app.layout_label = caption(color=p.CYAN)
-                    app.original_button = button("Original", app.original, height=29)
+                    app.trial_bar = strip(29)
+                    with app.trial_bar:
+                        app.original_button = button("Original", app.original)
+                        app.restore_button = button("Commit restore", app.commit_restore)
                     app.detail_box = ui.VStack(height=0, spacing=6)
                     with app.detail_box:
                         detail(app)
@@ -287,8 +302,15 @@ def mode(app, name):
     task = "Edit" if app.placing else name
     app.heading.text = {"Edit": "01    Live editing", "Measure": "02    Precision clearance",
                         "Inspect": "03    Plant inspection"}[task]
-    app.tabs["Edit"].tooltip = ("Edit stair machine in Layout" if app.demo.scenario.name == "injected"
-                                else "Open the move and layout tools")
+    app.tabs["Edit"].tooltip = "Open the move and layout tools"
+    app.repair_tools.visible = name == "Layout" and app.demo.scenario.name == "injected"
+    if app.repair_tools.visible:
+        xyz = repairs.example(app.demo)
+        app.try_example.visible = xyz is not None
+        app.try_example.text = "Try example"
+        app.return_list.text = "Review list"
+    app.inject_button.text = ("Reload errors" if app.demo.scenario.name == "injected"
+                              and app.demo.revision else "11 design errors")
     app.commit_button.text = "Commit layout" if name == "Layout" else "Commit"
     app.commit_button.tooltip = ("Update design only. No transport path is checked."
                                  if name == "Layout" else "Recheck path and endpoint before moving")
@@ -309,11 +331,37 @@ def layout(app):
     app.cameras.visible = not detail and app.mode != "Measure"
     app.list_box.visible = bool(app.rows) and not detail and app.mode != "Measure" and not app.inputs.dirty
     app.scan_result.visible = scan and not detail
-    app.layout_label.visible = app.original_button.visible = app._comparison is not None
+    app.layout_label.visible = app.trial_bar.visible = app._comparison is not None
+    restoring = bool(app._comparison and "pipe" in app._comparison)
+    app.restore_button.visible = restoring
+    app.original_button.text = "Cancel restore" if restoring else "Original"
     app.detail_box.visible = detail
     app.numbers_label.visible = edit
     app.plant_label.visible = scan
     app.scroll.scroll_y = 0
+
+
+def repair_actions(app):
+    picks = app.repair_choices()
+    app.actions.visible = bool(picks)
+    if not picks:
+        return
+    notes = []
+    for side, widget, pick in zip("AB", (app.edit_a, app.fix_button), picks):
+        widget.enabled = pick.kind != "fixed"
+        primary = pick.body in repairs.EXAMPLES or pick.kind == "restore"
+        highlight(widget, primary)
+        if pick.kind == "restore":
+            widget.text = "Preview restore"
+        elif pick.kind == "fixed":
+            widget.text = f"{side} fixed"
+        else:
+            widget.text = f"Edit {side}  #{pick.body}"
+        if pick.note:
+            notes.append(f"{side}  {pick.note}")
+        widget.tooltip = f"#{pick.body}  {pick.note or 'Edit the design placement'}"
+    app.repair_note.text = "   /   ".join(notes)
+    app.repair_note.visible = bool(notes)
 
 
 def paint_detail(app):
@@ -340,6 +388,7 @@ def paint_detail(app):
     app.note.visible = bool(data["note"])
     app.region_bar.visible = app.region_button.enabled
     app.overlap_bar.visible = app.only_button.enabled
+    repair_actions(app)
     app.compare_bar.visible = app.compare_button.enabled
     app.back_button.text = "Plant" if app._column else "Back"
     if app.placing:
@@ -371,7 +420,8 @@ def scan_report(app, label, report):
     if bounded:
         note.append(f"Volume upper bounds only: {bounded}")
     if n:
-        note.append("Select a pair to see where and how much.")
+        note.append("Select a pair to inspect and adjust." if app.demo.scenario.name == "injected"
+                    and not app._comparison else "Select a pair to see where and how much.")
     scan_summary(app, status, f"{status}    /    {n} violation{'s' if n != 1 else ''}",
                  f"{label}    /    {report['pose_kind']}",
                  f"{report['objects']:,} objects    /    {report['candidates']:,} exact queries\n"

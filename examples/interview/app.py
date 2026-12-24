@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import math
 import os
 import sys
 import time
@@ -100,6 +101,7 @@ import fabclash as fc  # noqa: E402
 import panel  # noqa: E402
 import presentation as present  # noqa: E402
 import inspection  # noqa: E402
+import repairs  # noqa: E402
 import motion  # noqa: E402
 from move_controls import MoveControls  # noqa: E402
 from kit_backend import load_backend  # noqa: E402
@@ -226,12 +228,13 @@ class App:
         sc = self.demo.open(name)
         if name == "injected" and placement:
             self.demo.select_stair_machine()
+        # Only an unchanged original instancer can be reused on a scenario reset.
         same = (not self._column and previous is not None and previous.name == name
-                and previous.subject == sc.subject)
+                and previous.subject == sc.subject and previous.editor.revision == 0)
         self._mount(same, placement or ("Move" if sc.subject else "Inspect"))
         log(f"scenario '{name}' open in {time.perf_counter() - started:.2f} s")
 
-    def _mount(self, same, mode):
+    def _mount(self, same, mode, *, reselect=False, edit_eye=None):
         sc = self.demo.scenario
         name = sc.name
         self.overlay.remove_rail()
@@ -242,7 +245,10 @@ class App:
         self.inputs.reset()
         self.cuda_button.enabled = True
         self._capture(mode)
-        if same:
+        if reselect:
+            self.view.reselect(sc)
+        elif same:
+            self.view.model = sc.model
             self.view.clear_inspection()
             self.view.alternative(None)
             self.view.isolate(False)
@@ -256,11 +262,18 @@ class App:
         self.replay_button.enabled = False
         self.rule_button.enabled = name == "move"
         settings = PANEL[name]
+        self.edit_eye = edit_eye
+        self.free_edit = bool(name == "injected" and sc.subject and sc.subject != [inspection.STAIR_PAIR[1]])
+        self.rail_button.visible = not self.free_edit
+        if self.free_edit:
+            settings = dict(presets=(), slider=1)
+            self.inputs.handles = True
         self._quiet = True
         self.slider.max = float(max(settings["slider"], 1))
         self._set_slider(0.)
         self.examples.collapsed = self.key_tools.collapsed = self.technical.collapsed = True
         self.preset_buttons.clear()
+        self.preset_buttons.visible = bool(settings["presets"])
         with self.preset_buttons:
             for mm in settings["presets"]:
                 ui.Button(f"{mm:g}", clicked_fn=lambda v=mm: self.go(float(v)))
@@ -279,7 +292,9 @@ class App:
         self._mode(mode)
         self._clear_results()
         self._show(None)
-        if sc.subject and self.placing:
+        if self.free_edit and self.placing:
+            self.inputs.select()
+        elif sc.subject and self.placing:
             self.drag_view()
         elif name in ("clean", "injected"):
             self.look("Level 4 open")
@@ -334,7 +349,19 @@ class App:
         self.check_plant()
 
     def enter_edit(self):
-        # A direct transition preserves the stair machine and its committed revision.
+        # An open finding takes precedence over the last edited object.
+        if self._detail and self.mode == "Inspect":
+            picks = self.repair_choices()
+            if picks:
+                for side, pick in enumerate(picks):
+                    if pick.kind == "restore" or pick.body in repairs.EXAMPLES:
+                        self.repair_side(side)
+                        return
+                self.alert.text = "Choose an editable side of the selected pair."
+                return
+            if self._comparison:
+                self.alert.text = "Finish or cancel the comparison before editing."
+                return
         if not self.placing:
             self.switch_mode("Layout" if self.demo.scenario.name == "injected" else "Move")
 
@@ -348,7 +375,7 @@ class App:
                 # Keep the inspected editor and its revision. USD must now draw
                 # the machine separately from the static point instancer.
                 self.demo.select_stair_machine()
-                self._mount(False, name)
+                self._mount(False, name, reselect=True)
             else:
                 self.open("move", placement=name)
             return
@@ -396,7 +423,9 @@ class App:
             self.pair_label.text = ""
 
     def back(self):
-        if self._column:
+        if self._comparison and "pipe" in self._comparison:
+            self.original()
+        elif self._column:
             self.switch_mode("Inspect")
         else:
             self._leave_detail(restore=True)
@@ -429,7 +458,10 @@ class App:
             self.inputs.handles = False
             self.inputs.coords.lock = None
             self.inputs.sync()
-        if sc.name == "injected":
+        if self.free_edit:
+            self.inputs.select()
+            return
+        if sc.name == "injected" and sc.subject == [inspection.STAIR_PAIR[1]]:
             # The exterior wall obscures the rail from the usual side camera.
             self.look("Stair clash")
             eye, center, _ = VIEWS["injected"]["Stair clash"]
@@ -503,6 +535,84 @@ class App:
         self.original_button.enabled = bool(alt)
         log("plant check", scope, len(self.rows), "violations", report["complete"])
 
+    def repair_choices(self):
+        if self.mode != "Inspect" or self._comparison or not self._detail:
+            return ()
+        return repairs.choices(self.demo, self.selected_row)
+
+    def repair_side(self, side):
+        """Revalidate the selection on click. Only the committed editor owns placements."""
+        picks = self.repair_choices()
+        if not picks or picks[side].kind == "fixed":
+            return
+        pick, row = picks[side], self.selected_row
+        if pick.kind == "restore":
+            self.preview_restore(pick.body)
+            return
+        eye = self._outside_pair(row, side)
+        self._restore_plant()
+        self.cancel()
+        self.demo.select_conflict(row, pick.body)
+        self._mount(False, "Layout", reselect=True, edit_eye=eye)
+
+    def try_placement(self):
+        xyz = repairs.example(self.demo)
+        if self.mode != "Layout" or xyz is None or self.inputs.busy or self._detail:
+            return
+        if self.inputs.dirty:
+            self.alert.text = "Apply or discard the draft first."
+            return
+        self.inputs.coords.set_mm(xyz)
+        self.preview_target()
+        self._settle()
+        self.inputs.focus()
+
+    def preview_restore(self, body):
+        """Show the corrected contact pair, keeping all member poses read-only."""
+        try:
+            alt = repairs.pipe_preview(self.demo, self.inspector.snapshot, self.selected_row, body)
+            sn = alt["snapshot"]
+            row = fc.measure_interference(sn, *alt["pair"])
+            if not row["complete"] or row["verdict"] != "CLEAR":
+                raise ValueError("The proposed pipe clearance needs review.")
+        except (RuntimeError, ValueError) as error:
+            self.alert.text = f"REVIEW    /    {error}"
+            return
+        self._leave_detail(restore=True)
+        self._comparison = alt
+        self.cuda_button.enabled = False
+        self.original_button.enabled = True
+        self.view.alternative(alt["poses"])
+        self._inspect(sn, row)
+        if not self._detail:
+            self._restore_plant()
+            self.check_plant(self._scope)
+            return
+        shift = (alt["poses"][body][:3, 3] - self.demo.pose(body)[:3, 3]) * ctl.MM
+        self.layout_label.text = (
+            f"PREVIEW    /    Restore {len(alt['poses'])} pipe parts    /    Path not checked\n"
+            f"#{body}    XYZ offset (mm)    " + " / ".join(f"{v:.3f}" for v in shift)
+            + f"\nWhole plant    {alt['before_count']} -> {alt['after_count']} violations")
+
+    def commit_restore(self):
+        alt = self._comparison
+        if not (alt and "pipe" in alt and self.mode == "Inspect" and self._detail):
+            return
+        try:
+            members = repairs.commit_pipe(self.demo, alt)
+        except (RuntimeError, ValueError) as error:
+            self.alert.text = f"REVIEW    /    {error}"
+            return
+        self._restore_plant()
+        self.view.refresh_placements(self.demo.scenario, members)
+        self._capture()
+        self._mode("Inspect")
+        self._show(None)
+        self.check_plant(self._scope)
+        self.alert.text = (f"Restored pipe run #{alt['pipe']}    /    REV {self.demo.revision}"
+                           f"    /    {alt['before_count']} -> {len(self.rows)} violations")
+        log("assembly restored", self.alert.text)
+
     def compare_layout(self):
         if not self._can_compare():
             return
@@ -528,9 +638,13 @@ class App:
     def original(self):
         if self._comparison is None:
             return
+        pair = self._comparison.get("pair", inspection.STAIR_PAIR)
         self._restore_plant()
         self.check_plant(self._scope)
-        self.show_row(next(i for i, r in enumerate(self.rows) if (r["a"], r["b"]) == inspection.STAIR_PAIR))
+        for i, r in enumerate(self.rows):
+            if (r["a"], r["b"]) == pair:
+                self.show_row(i)
+                break
 
     def _can_compare(self):
         r = self.selected_row
@@ -679,7 +793,7 @@ class App:
         self.pair_label.text = present.detail_text(r, self._region)
         panel.paint_detail(self)
         self.legend_label.text = "Overlap only" if self._only else "A blue   /   B yellow"
-        if self.mode == "Inspect" and not self._can_compare() and not self._comparison:
+        if self.mode == "Inspect" and not self.actions.visible and not self._comparison:
             self.legend_label.text += "   /   Inspect only"
         if not r["complete"]:
             self.legend_label.text = "REVIEW   /   No verified marker"
@@ -700,11 +814,35 @@ class App:
             else:
                 self.overlay.measure(r["pa_m"], r["pb_m"], gap, color)
 
+    def _outside_pair(self, row, side):
+        """Look from the selected side so the larger object cannot fill the view."""
+        i, j = row["a"], row["b"]
+        if side:
+            i, j = j, i
+        dx, dy = (np.mean(self._box(i), axis=0) - np.mean(self._box(j), axis=0))[:2]
+        length = math.hypot(dx, dy)
+        if length < .05:
+            return None
+        return np.array([1.9 * dx - 1.1 * dy, 1.9 * dy + 1.1 * dx, 1.4 * length]) / length
+
     def focus(self, close=True):
-        if self.selected_row:
-            camera = present.camera_for(self.selected_row, close=close, region=self._region)
-            if camera is not None:
-                self._camera(*camera)
+        r = self.selected_row
+        if not r:
+            return
+        camera = present.camera_for(r, close=close, region=self._region)
+        if camera is None:
+            return
+        # A close-up centred on a small clash can put the eye inside a machine.
+        # Start outside the smaller body. F can still zoom in on the witness.
+        if (not close and self.mode == "Inspect" and not self._comparison
+                and fab.MISC in (r["class_a"], r["class_b"])):
+            side = int(r["class_b"] == fab.MISC)
+            direction = self._outside_pair(r, side)
+            if direction is not None:
+                lo, hi = self._box(r["b" if side else "a"])
+                aim = (.5 * (lo + hi) + camera[1]) * .5
+                camera = (aim + direction * max(hi - lo) * 1.45, aim)
+        self._camera(*camera)
 
     def isolate(self):
         self._isolate = not self._isolate
@@ -921,8 +1059,10 @@ class App:
         if reply.status == "ACCEPTED":
             self.accepted = reply
             self.replay_button.enabled = True
-            self.view.set_poses("committed", self.demo.poses())
+            self.view.refresh_placements(self.demo.scenario, self.demo.members())
             self._capture()
+            if self.repair_tools.visible:
+                self.return_list.text = f"Review list ({reply.violations})"
         self._show(reply)
         log("commit", f"{xyz} mm:", ctl.describe(reply))
 
@@ -988,6 +1128,8 @@ class App:
             self.view.set_look("stop", None)
             return
         self.reason_label.text = ("Path    /    " if reply.command == "preview" else "") + ctl.REASONS[reply.reason]
+        if reply.reason == "layout committed":
+            self.reason_label.text = f"Design updated. {reply.violations} violations left. Path not checked."
         if reply.reason == "near limit":
             self.reason_label.text = "Clearance limit ahead. Shorten or redirect the move."
         if reply.limit and reply.status == "BLOCKED":
@@ -1134,6 +1276,8 @@ class App:
             frames(5)
 
         frames(60)
+        from kit_checks import repair_checks
+        repair_checks(self, expect, shows, shot, frames, click, drive)
         from kit_move_checks import move_checks
         move_checks(self, expect, shows, shot, frames, click, drive)
         from kit_checks import workspace_checks, layout_checks

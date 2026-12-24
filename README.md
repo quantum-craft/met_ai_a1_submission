@@ -43,7 +43,9 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 - **選配 CUDA**　預設會探測 CUDA 編譯器。啟用時需要相容的驅動、GPU、Toolkit 與 MSVC，預設為本機 GPU 編譯。GPU 只協助篩選，主要幾何運算在 CPU。
 - **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節選擇 `1 Edit`（Move 或 Layout）、`2 Measure`（精密間隙）、`3 Inspect`（全廠）。點一筆違規即可看 MAGNITUDE 與 LOCATION，按 F 聚焦，Esc 返回。若要直接操作三維平移，把 `clean` 改為 `move`，按 W 或 `XYZ (W)`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
 
-**試一次設計換位**　在 `Inspect` 按 `11 design errors`，按 `Equipment x building`，點唯一一筆違規，再按 `Edit layout`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
+**從清單逐筆調整**　`3 Inspect` → `11 design errors` 列出 12 筆。選機台 #13626 與推車 #13833，按 `Edit B  #13833`，用 XYZ 把手拖曳或按 `Try example`。預覽全廠 12 → 10 後按 `Commit layout` → `Review list`。機台與工作區兩筆會一起消失。遇到受限管組，按 `Preview restore` 核對設計圖和實測間隙，再決定提交或取消。其餘操作和範例位移見[手冊 §4.9](docs/展示操作手冊.md)。
+
+**單獨試樓梯換位**　在 `3 Inspect` 按 `11 design errors` 載入初始案例。若已有修改，按 `Reload errors` 會重置進度，想保留請直接查詢。按 `Equipment x building`，點唯一一筆違規，再按 `Edit B  #13692`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
 
 ## 驗證三個情境
 
