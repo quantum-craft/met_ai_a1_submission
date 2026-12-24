@@ -54,9 +54,11 @@ class MoveControls:
         self.app.cancel_button.enabled = True
         self.app.rail_button.enabled = self.app.slider.enabled = False
         self.app.preset_buttons.enabled = False
+        # Do not display a green result for coordinates still being typed.
+        self.app.motion_card.visible = self.app.end_tools.visible = self.app.list_box.visible = False
         self.app.overlay.rail_visible(False)
         self.app.coord_note.text = "Draft only. Apply or Enter to preview. Esc to discard."
-        self.warn("Unapplied coordinates. Results still refer to the previous target.")
+        self.warn("Draft. Apply to check these coordinates.")
 
     def _blur(self):
         self.field = None
@@ -72,12 +74,14 @@ class MoveControls:
                     field.model.set_value(value)
         finally:
             self._writing = False
+        if self.dirty:
+            a.motion_card.visible = a.end_tools.visible = not a._detail
+            a.list_box.visible = bool(a.rows) and not a._detail
         self.dirty = False
         a.preset_buttons.enabled = True
         a.end_button.enabled = bool(a.demo.scenario.subject)
         a.coord_button.text = "World (mm)" if self.world else "Offset (mm)"
-        a.coord_note.text = ("World XYZ of primary origin" if self.world else "Offset from home") + (
-            "    /    mm or um    /    Enter previews in fields")
+        a.coord_note.text = ("World origin" if self.world else "Offset from home") + "    /    Enter previews"
 
     def discard(self):
         self._blur()
@@ -174,8 +178,7 @@ class MoveControls:
         self.gizmo.refresh(*self.geometry(), locked=self.coords.lock, selected=self.handles)
         sc = a.demo.scenario
         drag = f"   /   {self.axis} drag" if self.axis else ""
-        a.offset_label.text = (f"#{sc.subject[0]}    {len(a.demo.members())} linked    /    "
-                               f"Offset XYZ (mm)   {'   '.join(self.coords.texts())}{drag}")
+        a.offset_label.text = f"#{sc.subject[0]}    {len(a.demo.members())} linked    /    Rail presets (mm){drag}"
 
     def select(self):
         a = self.app
@@ -385,6 +388,15 @@ class Keyboard:
             if first:
                 c.focus()
             return False
+        if a._detail:
+            if key in ("LEFT", "RIGHT") and a.region_bar.visible:
+                if first:
+                    a.next_region(-1 if key == "LEFT" else 1)
+                return False
+            if key == "ESCAPE" and first:
+                a.back()
+                return False
+            return True
         if not a.placing:
             return True
         if key == "ESCAPE":
@@ -397,6 +409,14 @@ class Keyboard:
             if first and not self._enter_down:
                 self._enter_down = True
                 a.commit()
+            return False
+        if key == "W" and not c.busy:
+            mouse = self.input.get_mouse_value
+            if any(mouse(self.mouse, b) for b in (carb.input.MouseInput.RIGHT_BUTTON,
+                                                  carb.input.MouseInput.MIDDLE_BUTTON)):
+                return True
+            if first:
+                c.select()
             return False
         if key in ("X", "Y", "Z"):
             if first:

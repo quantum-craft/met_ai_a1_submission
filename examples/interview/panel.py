@@ -1,8 +1,16 @@
-"""Docked controls. Keep actions outside the scrolling evidence pane."""
+"""Three task views. The result card and the 3D marker use the same selection."""
+from contextlib import contextmanager
+
 import omni.ui as ui
 
 import presentation as p
 from coordinates import STEPS_UM
+
+ACTIVE = 0xFF875F18
+IDLE = 0xFF493E36
+DARK = 0xFF2E251E
+COLOUR = {"BLOCKED": p.RED, "CLEAR": p.GREEN, "ACCEPTED": p.GREEN, "REVIEW": p.GOLD,
+          "STALE": p.GOLD, "UPDATED": p.CYAN, "PENDING": p.GOLD}
 
 
 def button(text, action, **kwargs):
@@ -13,164 +21,387 @@ def caption(text="", color=p.WHITE, size=14):
     return ui.Label(text, height=0, word_wrap=True, style={"color": color, "font_size": size})
 
 
-def strip():
-    return ui.HStack(height=26, spacing=4)
+def headline(size=22, color=p.WHITE):
+    # Large dynamic labels must stay on a single line in Kit, including their unit.
+    return ui.Label("", height=size+7, word_wrap=False, style={"font_size": size, "color": color})
 
 
-def movement(app):
+def strip(height=26):
+    return ui.HStack(height=height, spacing=4)
+
+
+def highlight(widget, selected):
+    widget.style = {"background_color": ACTIVE if selected else IDLE}
+
+
+@contextmanager
+def card():
+    with ui.ZStack(height=0):
+        ui.Rectangle(style={"background_color": DARK, "border_radius": 6})
+        with ui.HStack(height=0):
+            ui.Spacer(width=10)
+            with ui.VStack(height=0, spacing=3):
+                ui.Spacer(height=5)
+                yield
+                ui.Spacer(height=5)
+            ui.Spacer(width=10)
+
+
+def placement(app):
     inputs = app.inputs
+    with strip(29):
+        for mode in ("Move", "Layout"):
+            app.tabs[mode] = button(mode, lambda x=mode: app.switch_mode(x))
+    app.tabs["Move"].tooltip = "Transport: check path and destination"
+    app.tabs["Layout"].tooltip = "Design only: check destination. No transport or load-bearing proof."
     with strip():
         app.rail_button = button("Rail", inputs.use_rail)
-        app.xyz_button = button("XYZ handles", inputs.select)
+        app.xyz_button = button("XYZ  (W)", inputs.select)
         app.frame_button = button("Focus  (F)", inputs.focus)
-        app.coord_button = button("Offset (mm)", inputs.switch_units)
-        app.coord_button.tooltip = "Switch between world position and displacement from the initial pose"
+    app.offset_label = caption(color=p.CYAN, size=13)
+    app.slider = ui.FloatSlider(min=0., max=1000., height=24, format="%.3f")
+    app.slider.model.add_value_changed_fn(app._slider_moved)
+    app.slider.model.add_begin_edit_fn(app._slider_began)
+    app.slider.model.add_end_edit_fn(app._slider_ended)
+    app.off_rail_label = caption("Off rail. Use XYZ or choose a new rail preset.", p.GOLD, 13)
+    app.preset_buttons = strip()
+
+
+def input_tools(app):
+    inputs = app.inputs
+    app.examples = ui.CollapsableFrame("Examples & rules", collapsed=True, height=0)
+    with app.examples:
+        with ui.VStack(height=0, spacing=4):
+            caption("Opening an example resets the scene.", p.GOLD, 13)
+            for pair in ((("move", "Machine + 15"), ("injected", "Stair #13692")),
+                         (("instrument", "Foreign pipe"), ("review", "No proof"))):
+                with strip():
+                    for name, title in pair:
+                        button(title, lambda n=name: app.open_subject(n))
+            with strip():
+                app.rule_button = button("Pipe rule 40 mm", app.tighten_rule)
+                app.replay_button = button("Replay commit", app.replay)
+            with strip():
+                button("Reset scenario", lambda: app.open_subject(app.demo.scenario.name))
     app.fields = []
     with strip():
         for axis, colour in zip("XYZ", (p.RED, p.GREEN, p.CYAN)):
-            ui.Label(axis, width=14, style={"color": colour})
+            ui.Label(axis, width=13, style={"color": colour})
             field = ui.StringField()
             field.model.add_begin_edit_fn(inputs.begin_field)
             field.model.add_value_changed_fn(inputs.edited)
             field.model.add_end_edit_fn(inputs.end_field)
             field.tooltip = "Millimetres or um. Enter previews only. Esc discards the draft."
             app.fields.append(field)
-        app.apply_button = button("Apply", inputs.apply, width=60)
     with strip():
-        app.step_buttons = {}
-        for um in STEPS_UM:
-            app.step_buttons[um] = button(f"{um / 1000:g}", lambda v=um: inputs.set_step(v))
-    with strip():
-        app.lock_buttons = {axis: button(axis, lambda a=axis: inputs.lock(a), width=31) for axis in "XYZ"}
-        app.key_label = ui.Label("", style={"font_size": 13, "color": p.CYAN})
-        app.key_label.tooltip = "Arrows: X / Y. Page Up & Down: Z. Shift: 10x. Locked: Left & Right."
+        app.coord_button = button("Offset (mm)", inputs.switch_units)
+        app.coord_button.tooltip = "Switch between world position and offset from the initial pose"
+        app.apply_button = button("Apply preview", inputs.apply)
     app.coord_note = caption(color=p.MUTED, size=13)
+    app.key_label = caption(color=p.CYAN, size=13)
+    app.key_tools = ui.CollapsableFrame("Step & axis lock", collapsed=True, height=0)
+    with app.key_tools:
+        with ui.VStack(height=0, spacing=3):
+            caption("Step in mm   /   Shift multiplies by 10", p.MUTED, 13)
+            app.step_buttons = {}
+            for steps in (STEPS_UM[:4], STEPS_UM[4:]):
+                with strip():
+                    for um in steps:
+                        app.step_buttons[um] = button(f"{um / 1000:g}", lambda v=um: inputs.set_step(v))
+            with strip():
+                app.lock_buttons = {axis: button(f"Lock {axis}", lambda a=axis: inputs.lock(a)) for axis in "XYZ"}
+
+
+def measure(app):
+    caption("Column clearance   /   Required 25 mm", p.CYAN)
+    app.column_buttons = {}
+    with strip(29):
+        for gap in (24999, 25000, 25001):
+            app.column_buttons[gap] = button(f"{gap/1000:.3f} mm", lambda n=gap: app.measure_column(n))
+    with strip():
+        ui.Label("Gap (um)", width=71)
+        app.gap_field = ui.IntField()
+        button("Measure gap", lambda: app.measure_column(app.gap_field.model.as_int))
+    with strip():
+        ui.Label("Plant IDs", width=71)
+        app.id_a, app.id_b = ui.IntField(), ui.IntField()
+        button("Measure IDs", app.measure_ids, width=104)
+    for field in (app.gap_field, app.id_a, app.id_b):
+        field.model.add_begin_edit_fn(app.inputs.begin_field)
+        field.model.add_end_edit_fn(app.inputs.end_field)
+
+
+def detail(app):
+    with strip():
+        app.back_button = button("Back", app.back)
+        app.focus_button = button("Focus  (F)", app.focus)
+        app.isolate_button = button("Context", app.isolate)
+    with card():
+        app.verdict = headline()
+        app.objects = caption(size=16)
+        ui.Line(height=2, style={"color": IDLE})
+        app.metric_heading = headline(13, p.CYAN)
+        app.metric = headline(28)
+        app.secondary = caption(size=16)
+        app.region_bar = strip(28)
+        with app.region_bar:
+            app.previous_button = button("Previous region", lambda: app.next_region(-1))
+            app.region_button = button("Next region", app.next_region)
+        ui.Spacer(height=3)
+        app.location_heading = headline(13, p.CYAN)
+        app.point_table = ui.VStack(height=0, spacing=2)
+        app.locations = []
+        with app.point_table:
+            app.point_keys = strip(17)
+            with app.point_keys:
+                ui.Spacer(width=22)
+                ui.Label("A    /    Blue", style={"font_size": 13, "color": p.CYAN})
+                ui.Label("B    /    Yellow", style={"font_size": 13, "color": p.GOLD})
+            for axis, colour in zip("XYZ", (p.RED, p.GREEN, p.CYAN)):
+                with strip(20):
+                    ui.Label(axis, width=22, style={"font_size": 15, "color": colour})
+                    app.locations.append((ui.Label("", style={"font_size": 15}),
+                                          ui.Label("", style={"font_size": 15})))
+        app.note = caption(color=p.GOLD)
+    app.overlap_bar = strip()
+    with app.overlap_bar:
+        app.only_button = button("Overlap only", app.intersection_only)
+        app.show_button = button("Hide overlap", app.toggle_intersection)
+    app.legend_label = caption(color=p.MUTED, size=13)
+    app.compare_bar = strip(29)
+    with app.compare_bar:
+        app.compare_button = button("Compare layout", app.compare_layout)
+        app.fix_button = button("Edit layout", lambda: app.switch_mode("Layout"))
+        app.fix_button.tooltip = "Edit the stair machine at the current revision. Destination only."
 
 
 def build(app):
     w = app.window = ui.Window("fabclash", width=540, height=930)
     w.frame.set_style({
-        "Button": {"background_color": 0xFF443934, "border_radius": 4},
-        "Button:hovered": {"background_color": 0xFF655446},
-        "Button:pressed": {"background_color": 0xFF836D41},
+        "Button": {"background_color": IDLE, "border_radius": 4},
+        "Button:hovered": {"background_color": 0xFF745E4B},
+        "Button:pressed": {"background_color": ACTIVE},
         "Button.Label": {"color": p.WHITE, "font_size": 14},
         "Button:disabled": {"background_color": 0xFF332E2C},
-        "Button.Label:disabled": {"color": 0xFF827A72},
-        "Field": {"background_color": 0xFF24201E, "color": p.WHITE},
+        "Button.Label:disabled": {"color": 0xFF998B80},
+        "Field": {"background_color": DARK, "color": p.WHITE},
+        "CollapsableFrame": {"background_color": 0xFF38312B, "secondary_color": DARK},
+        "CollapsableFrame.Title": {"font_size": 14, "color": p.WHITE},
     })
     with w.frame:
         with ui.VStack(spacing=5):
-            with ui.HStack(height=23):
-                ui.Label("  FABCLASH    /    3D  LAYOUT", style={"font_size": 15, "color": p.CYAN})
+            with ui.HStack(height=24):
+                app.heading = ui.Label("", style={"font_size": 15, "color": p.CYAN})
                 app.rev_badge = ui.Label("", width=0, style={"color": p.MUTED})
             app.tabs = {}
-            with ui.HStack(height=32, spacing=4):
-                for mode in ("Inspect", "Move", "Layout", "Measure"):
-                    app.tabs[mode] = button(mode, lambda x=mode: app.switch_mode(x))
-                app.tabs["Layout"].tooltip = "Revise the design. Only the destination is checked."
-                app.tabs["Move"].tooltip = "Check the entire transport path and the destination."
-            app.scenario_label = caption(color=p.MUTED, size=13)
-            app.inspect_bar = ui.VStack(height=0, spacing=4)
-            with app.inspect_bar:
-                with strip():
-                    button("As designed", lambda: app.open_scan("clean"))
-                    button("11 design errors", lambda: app.open_scan("injected"))
-                with strip():
-                    button("Check whole plant", app.check_plant)
-                    button("Equipment x building", lambda: app.check_plant("equipment_structure"))
-                with strip():
-                    app.compare_button = button("Compare layout", app.compare_layout)
-                    app.original_button = button("Original", app.original)
-                    app.cuda_button = button("CPU / CUDA", app.compare_cuda)
+            with strip(34):
+                app.tabs["Edit"] = button("1  Edit", app.enter_edit)
+                app.tabs["Measure"] = button("2  Measure", lambda: app.switch_mode("Measure"))
+                app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect"))
+            app.scenario_label = caption(color=p.WHITE, size=13)
+            app.alert = caption(color=p.GOLD)
+            # The splitter can leave the scrolling child without mouse focus.
+            # Keep the rail in the parent so its first drag reaches the slider.
             app.move_bar = ui.VStack(height=0, spacing=4)
             with app.move_bar:
-                with strip():
-                    for name, title in (("move", "Machine + 15"), ("injected", "Stair #13692"),
-                                        ("instrument", "Foreign pipe"), ("review", "No proof")):
-                        button(title, lambda n=name: app.open_subject(n)).tooltip = "Open a fresh scenario"
-                with strip():
-                    app.commit_button = button("Commit", app.commit)
-                    app.cancel_button = button("Cancel", app.cancel)
-                    app.end_button = button("End pose only", app.end_pose_only)
-                movement(app)
-                app.offset_label = caption("Offset from home (mm)   /   Drag the blue rail or slider", p.CYAN, 13)
-                app.slider = ui.FloatSlider(min=0., max=1000., height=24, format="%.3f")
-                app.slider.model.add_value_changed_fn(app._slider_moved)
-                app.slider.model.add_begin_edit_fn(app._slider_began)
-                app.slider.model.add_end_edit_fn(app._slider_ended)
-                app.off_rail_label = caption("Multi-axis or outside rail range. Use XYZ or a rail preset.", p.GOLD, 13)
-                app.preset_buttons = strip()
-                with strip():
-                    app.rule_button = button("Pipe rule 40 mm", app.tighten_rule)
-                    app.replay_button = button("Replay commit", app.replay)
-                    button("Reset scenario", lambda: app.open_subject(app.demo.scenario.name))
-            app.measure_bar = ui.VStack(height=0, spacing=4)
-            with app.measure_bar:
-                caption("COLUMN TEST    /    25 mm required", p.CYAN, 13)
-                with strip():
-                    for gap in (24999, 25000, 25001):
-                        button(f"{gap/1000:.3f} mm", lambda n=gap: app.measure_column(n))
-                with strip():
-                    ui.Label("Gap (um)", width=76)
-                    app.gap_field = ui.IntField()
-                    button("Measure gap", lambda: app.measure_column(app.gap_field.model.as_int))
-                with strip():
-                    ui.Label("Plant IDs", width=76)
-                    app.id_a, app.id_b = ui.IntField(), ui.IntField()
-                    button("Measure IDs", app.measure_ids)
-                for field in (app.gap_field, app.id_a, app.id_b):
-                    field.model.add_begin_edit_fn(app.inputs.begin_field)
-                    field.model.add_end_edit_fn(app.inputs.end_field)
-            ui.Line(height=2, style={"color": 0xFF655546})
-            app.view_buttons = strip()
-            with ui.ScrollingFrame(horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF):
-                with ui.VStack(height=0, spacing=5):
-                    app.alert = caption(color=p.GOLD)
-                    app.motion_summary = ui.VStack(height=0, spacing=3)
+                placement(app)
+            app.scroll = ui.ScrollingFrame(horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF)
+            with app.scroll:
+                with ui.VStack(height=0, spacing=6):
+                    app.inspect_bar = ui.VStack(height=0, spacing=4)
+                    with app.inspect_bar:
+                        with strip():
+                            button("As designed", lambda: app.open_scan("clean")).tooltip = "Reload clean example"
+                            button("11 design errors", lambda: app.open_scan("injected")).tooltip = "Reload injected example"
+                        with strip(30):
+                            app.scan_all = button("Check whole plant", app.check_plant)
+                            app.scan_building = button("Equipment x building", lambda: app.check_plant("equipment_structure"))
+                    app.input_tools = ui.VStack(height=0, spacing=4)
+                    with app.input_tools:
+                        input_tools(app)
+                    app.measure_bar = ui.VStack(height=0, spacing=4)
+                    with app.measure_bar:
+                        measure(app)
+                    app.motion_summary = ui.VStack(height=0, spacing=4)
                     with app.motion_summary:
-                        app.status_label = ui.Label("", height=27, style={"font_size": 22})
-                        app.reason_label = caption()
-                        app.numbers_label = caption(color=p.MUTED, size=13)
-                        app.end_label = caption(color=p.CYAN)
-                    app.plant_label = caption()
+                        app.motion_card = ui.VStack(height=0)
+                        with app.motion_card, card():
+                            app.status_label = headline()
+                            app.reason_label = caption()
+                            app.path_label = caption(color=p.CYAN, size=15)
+                            app.end_status = caption(size=15)
+                            app.progress = caption(color=p.MUTED, size=13)
+                        with strip(30):
+                            app.commit_button = button("Commit", app.commit)
+                            app.cancel_button = button("Cancel", app.cancel)
+                    app.scan_result = ui.VStack(height=0)
+                    with app.scan_result:
+                        with card():
+                            app.scan_status = headline(20)
+                            app.scan_scope = caption()
+                            app.scan_stats = caption(color=p.CYAN)
+                            app.scan_note = caption(color=p.GOLD, size=13)
                     app.layout_label = caption(color=p.CYAN)
-                    app.detail_box = ui.VStack(height=0, spacing=4)
+                    app.original_button = button("Original", app.original, height=29)
+                    app.detail_box = ui.VStack(height=0, spacing=6)
                     with app.detail_box:
-                        with strip():
-                            app.focus_button = button("Focus", app.focus)
-                            app.isolate_button = button("Isolate", app.isolate)
-                            app.back_button = button("Back", app.back)
-                        with strip():
-                            app.show_button = button("Hide overlap", app.toggle_intersection)
-                            app.only_button = button("Overlap only", app.intersection_only)
-                            app.region_button = button("Next region", app.next_region)
-                    app.pair_label = caption()
-                    app.legend_label = caption(color=p.MUTED, size=13)
-                    app.rows_title = caption(color=p.CYAN, size=13)
-                    app.filters = strip()
-                    with app.filters:
-                        for category in p.FILTERS:
-                            button(category, lambda c=category: app.filter_rows(c))
-                    app.rows_frame = ui.ScrollingFrame(height=175,
-                        horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF)
-                    with ui.HStack(height=22, spacing=6):
-                        app.volumes = ui.CheckBox(width=20)
-                        ui.Label("Show work areas and keep-out volumes")
+                        detail(app)
+                    app.list_box = ui.VStack(height=0, spacing=4)
+                    with app.list_box:
+                        app.rows_title = caption(color=p.CYAN, size=13)
+                        app.filters = ui.CollapsableFrame("Filter results", collapsed=True, height=0)
+                        app.filter_buttons = {}
+                        with app.filters:
+                            with ui.VStack(height=0, spacing=3):
+                                for categories in (p.FILTERS[:3], p.FILTERS[3:]):
+                                    with strip(24):
+                                        for category in categories:
+                                            app.filter_buttons[category] = button(category, lambda c=category: app.filter_rows(c))
+                        app.rows_frame = ui.ScrollingFrame(height=200,
+                            horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF)
+                    app.end_tools = ui.VStack(height=0, spacing=4)
+                    with app.end_tools:
+                        app.end_button = button("End pose only", app.end_pose_only, height=26)
+                        app.end_label = caption(color=p.CYAN, size=13)
+                    app.cuda_button = button("CPU / CUDA", app.compare_cuda, height=26)
+                    app.cameras = ui.CollapsableFrame("Cameras & visibility", collapsed=True, height=0)
+                    with app.cameras:
+                        with ui.VStack(height=0, spacing=4):
+                            app.view_buttons = strip()
+                            with ui.HStack(height=22, spacing=6):
+                                app.volumes = ui.CheckBox(width=20)
+                                ui.Label("Show work areas and keep-out volumes", style={"font_size": 13})
                     app.volumes.model.add_value_changed_fn(lambda m: app.view.show_volumes(m.as_bool))
-                    app.revision_label = caption(color=p.MUTED, size=13)
-                    app.picture_label = caption(color=p.MUTED, size=13)
-                    ui.Spacer(height=7)
-
+                    app.technical = ui.CollapsableFrame("Technical details", collapsed=True, height=0)
+                    with app.technical:
+                        with ui.VStack(height=0, spacing=5):
+                            app.plant_label = caption()
+                            app.numbers_label = caption()
+                            app.pair_label = caption()
+                            app.revision_label = caption(color=p.MUTED, size=13)
+                            app.picture_label = caption(color=p.MUTED, size=13)
+                    ui.Spacer(height=8)
 
 def mode(app, name):
     app.mode = name
-    app.inspect_bar.visible = name == "Inspect"
-    app.move_bar.visible = app.motion_summary.visible = app.placing
+    task = "Edit" if app.placing else name
+    app.heading.text = {"Edit": "01    Live editing", "Measure": "02    Precision clearance",
+                        "Inspect": "03    Plant inspection"}[task]
+    app.tabs["Edit"].tooltip = ("Edit stair machine in Layout" if app.demo.scenario.name == "injected"
+                                else "Open the move and layout tools")
     app.commit_button.text = "Commit layout" if name == "Layout" else "Commit"
     app.commit_button.tooltip = ("Update design only. No transport path is checked."
                                  if name == "Layout" else "Recheck path and endpoint before moving")
     app.end_button.text = "Check target" if name == "Layout" else "End pose only"
-    app.measure_bar.visible = name == "Measure"
-    for tab, button_widget in app.tabs.items():
-        button_widget.style = ({"background_color": 0xFF77602B, "color": p.WHITE}
-                               if name == tab else {"background_color": 0xFF443934})
+    for tab, widget in app.tabs.items():
+        highlight(widget, tab in (task, name))
+    layout(app)
+
+
+def layout(app):
+    """Keep only task-relevant actions visible, including a way out of a trial."""
+    detail, scan = app._detail, app.mode == "Inspect"
+    edit = app.placing and not detail
+    app.inspect_bar.visible = app.cuda_button.visible = scan and not detail
+    app.move_bar.visible = app.input_tools.visible = app.motion_summary.visible = edit
+    app.motion_card.visible = app.end_tools.visible = edit and not app.inputs.dirty
+    app.measure_bar.visible = app.mode == "Measure"
+    app.cameras.visible = not detail and app.mode != "Measure"
+    app.list_box.visible = bool(app.rows) and not detail and app.mode != "Measure" and not app.inputs.dirty
+    app.scan_result.visible = scan and not detail
+    app.layout_label.visible = app.original_button.visible = app._comparison is not None
+    app.detail_box.visible = detail
+    app.numbers_label.visible = edit
+    app.plant_label.visible = scan
+    app.scroll.scroll_y = 0
+
+
+def paint_detail(app):
+    row = app.selected_row
+    data = p.evidence_card(row, app._region)
+    status = data["status"]
+    app.verdict.text = "MEASURE ONLY" if status == "NOT_APPLICABLE" else status
+    app.verdict.style = {"font_size": 22, "color": COLOUR.get(status, p.CYAN)}
+    app.objects.text = data["title"]
+    app.metric_heading.text = "MAGNITUDE    /    " + data["metric_label"]
+    app.metric.text = data["metric"]
+    app.secondary.text = data["secondary"]
+    points = data["location"]
+    description = ("Interior point (m)" if row.get("regions") else "Nearest points (m)"
+                   if len(points) == 2 else "Contact (m)" if points else "No verified point")
+    app.location_heading.text = f"LOCATION    /    {description}"
+    app.point_keys.visible = len(points) == 2
+    app.point_table.visible = bool(points)
+    for axis, widgets in enumerate(app.locations):
+        for i, widget in enumerate(widgets):
+            widget.visible = i < len(points)
+            widget.text = f"{points[i][axis]:.6f}" if i < len(points) else ""
+    app.note.text = data["note"]
+    app.note.visible = bool(data["note"])
+    app.region_bar.visible = app.region_button.enabled
+    app.overlap_bar.visible = app.only_button.enabled
+    app.compare_bar.visible = app.compare_button.enabled
+    app.back_button.text = "Plant" if app._column else "Back"
+    if app.placing:
+        app.back_button.text = "Back to edit"
+    app.isolate_button.visible = not app._column
+    layout(app)
+
+
+def scan_summary(app, status, text, scope, stats="", note=""):
+    app.scan_status.text = text
+    app.scan_status.style = {"font_size": 20, "color": COLOUR.get(status, p.CYAN)}
+    app.scan_scope.text = scope
+    app.scan_stats.text = stats
+    app.scan_note.text = note
+    app.scan_note.visible = bool(note)
+    app.scan_stats.visible = bool(stats)
+    highlight(app.scan_all, scope.startswith("Whole plant"))
+    highlight(app.scan_building, scope.startswith("Equipment x building"))
+
+
+def scan_report(app, label, report):
+    n = len(report["rows"])
+    pending = report["pending_count"]
+    bounded = report["bounded_volume_count"]
+    status = "REVIEW" if pending or not report["complete"] else "BLOCKED" if n else "CLEAR"
+    note = []
+    if pending:
+        note.append(f"{pending} pending")
+    if bounded:
+        note.append(f"Volume upper bounds only: {bounded}")
+    if n:
+        note.append("Select a pair to see where and how much.")
+    scan_summary(app, status, f"{status}    /    {n} violation{'s' if n != 1 else ''}",
+                 f"{label}    /    {report['pose_kind']}",
+                 f"{report['objects']:,} objects    /    {report['candidates']:,} exact queries\n"
+                 f"{report['possible_pairs']:,} possible pairs", "\n".join(note))
+
+
+def motion_summary(app, reply):
+    app.path_label.text = app.end_status.text = app.progress.text = ""
+    status = reply.status if reply else "READY"
+    if app.frame and status == "CLEAR" and app.frame["end_status"] != "CLEAR":
+        status = app.frame["end_status"]
+    app.status_label.text = status
+    app.status_label.style = {"font_size": 22, "color": COLOUR.get(status, p.CYAN)}
+    if reply is None:
+        app.reason_label.text = "Drag in the viewport or enter XYZ in mm."
+        app.progress.text = "W  XYZ handles     F  Focus     Esc  Cancel"
+    app.path_label.visible = app.end_status.visible = bool(app.frame)
+    if not app.frame:
+        return
+    frame = app.frame
+    end = frame["end_status"]
+    app.end_status.text = f"Target: {end}    /    {len(frame['affected'])} affected"
+    app.end_status.style = {"font_size": 15, "color": COLOUR.get(end, p.WHITE)}
+    if app.mode == "Layout":
+        app.path_label.text = f"Whole plant: {frame['before_count']} -> {frame['after_count']} violations"
+    elif not frame["path_checked"]:
+        app.path_label.text = "Path not checked"
+    else:
+        app.path_label.text = f"Path: {frame['path_status']}"
+        if reply.status == "BLOCKED" and reply.proven_mm is not None:
+            app.path_label.text += f"    /    Proven clear: {reply.proven_mm:.3f} mm"
+    app.progress.text = "Preview only. Release to finish checking."
+

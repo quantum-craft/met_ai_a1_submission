@@ -134,15 +134,6 @@ VIEWS = {
     },
     "review": {"Boxes": ((2.4, -3.6, 2.6), (0.5, 0.0, 0.4), None)},
 }
-STATUS_COLOUR = {  # omni.ui colours are 0xAABBGGRR
-    "CLEAR": 0xFF4CCC33,
-    "ACCEPTED": 0xFF4CCC33,
-    "UPDATED": 0xFFE0A040,
-    "BLOCKED": 0xFF3838CC,
-    "REVIEW": 0xFFD95AA6,
-    "STALE": 0xFF19A0FA,
-    "": 0xFFBBBBBB,
-}
 TARGET_LOOK = {
     "CLEAR": "clear",
     "ACCEPTED": "clear",
@@ -268,6 +259,7 @@ class App:
         self._quiet = True
         self.slider.max = float(max(settings["slider"], 1))
         self._set_slider(0.)
+        self.examples.collapsed = self.key_tools.collapsed = self.technical.collapsed = True
         self.preset_buttons.clear()
         with self.preset_buttons:
             for mm in settings["presets"]:
@@ -287,15 +279,19 @@ class App:
         self._mode(mode)
         self._clear_results()
         self._show(None)
-        if name == "injected" and sc.subject:
-            self.look("Stair clash")
+        if sc.subject and self.placing:
+            self.drag_view()
+        elif name in ("clean", "injected"):
+            self.look("Level 4 open")
 
     def _mode(self, name):
         sc = self.demo.scenario
         panel.mode(self, name)
-        self.scenario_label.text = f"{sc.name}   /   {len(sc.model):,} objects, {len(sc.subject)} of them move"
+        self.scenario_label.text = f"{sc.name}   /   {len(sc.model):,} objects"
+        if name == "Move":
+            self.scenario_label.text += f", {len(sc.subject)} of them move"
         if name == "Layout":
-            self.scenario_label.text = f"LAYOUT   /   {sc.name}   /   Design only. Path not checked."
+            self.scenario_label.text = f"Layout   /   {sc.name}   /   Path not checked. Support area not verified."
         self.rev_badge.text = f"REV  {self.demo.revision}   "
         self.offset_label.text = f"Home offset (mm)   /   {sc.name}   /   {len(sc.subject)} linked"
         self.alert.text = self.backend_error
@@ -303,11 +299,11 @@ class App:
         with self.view_buttons:
             if name != "Measure":
                 for label in VIEWS[sc.name]:
-                    ui.Button(label, clicked_fn=lambda v=label: self.look(v))
+                    short = {"Machine from above": "Top", "Under the slab": "Slab",
+                             "Level 4 open": "Level 4", "Level 1 open": "Level 1"}
+                    ui.Button(short.get(label, label), clicked_fn=lambda v=label: self.look(v)).tooltip = label
                 if self.placing:
                     ui.Button("Drag view", clicked_fn=self.drag_view)
-            else:
-                ui.Button("Return to plant", clicked_fn=lambda: self.switch_mode("Inspect"))
         if self.placing:
             if self.motion.layout != (name == "Layout"):
                 self.motion.cancel()
@@ -328,12 +324,19 @@ class App:
     def _clear_results(self):
         self.layout_label.text = self.plant_label.text = self.legend_label.text = ""
         self._list_rows([])
-        self.detail_box.visible = self.compare_button.enabled = False
+        self.compare_button.enabled = False
         self.original_button.enabled = self._comparison is not None
+        panel.scan_summary(self, "READY", "READY", "Choose a scope to run a check.")
+        panel.layout(self)
 
     def open_scan(self, name):
         self.open(name)
         self.check_plant()
+
+    def enter_edit(self):
+        # A direct transition preserves the stair machine and its committed revision.
+        if not self.placing:
+            self.switch_mode("Layout" if self.demo.scenario.name == "injected" else "Move")
 
     def switch_mode(self, name):
         if name == self.mode:
@@ -375,7 +378,8 @@ class App:
             return
         self._detail = False
         self.selected_row = self._poses = None
-        self.detail_box.visible = self.compare_button.enabled = False
+        self.compare_button.enabled = False
+        panel.layout(self)
         self.view.clear_inspection()
         self.view.isolate(False)
         self.overlay.clear()
@@ -438,7 +442,8 @@ class App:
         if (np.asarray(eye, dtype=float) - middle) @ side < 0:
             side = -side  # prefer the side the scenario's first view looks from
         extent = hi - lo
-        width = 1.3 * (abs(extent @ sc.axis) + length)  # what the picture should span
+        aspect = self.viewport.resolution[0] / max(1, self.viewport.resolution[1])
+        width = max(1.3 * (abs(extent @ sc.axis) + length), 1.15 * aspect * np.linalg.norm(extent))  # what the picture should span
         distance = max(2.2 * width, 0.5 * abs(extent @ side) + 1.5)
         self._leave_detail()
         self.view.cut_above(cut)
@@ -492,7 +497,9 @@ class App:
             f"{report['bounded_volume_count']} volume bounds\n"
             f"Policy rows    /    {'complete' if report['complete'] else 'REVIEW'}"
         )
+        panel.scan_report(self, label, report)
         self._list_rows(report["rows"], snapshot, label)
+        panel.layout(self)
         self.original_button.enabled = bool(alt)
         log("plant check", scope, len(self.rows), "violations", report["complete"])
 
@@ -539,6 +546,7 @@ class App:
         self._list_rows([])
         c = self.demo.compare_cuda()
         if not c.available:
+            panel.scan_summary(self, "REVIEW", "CUDA unavailable", "Use CPU checks.", note=str(c.reason))
             self.plant_label.text = (
                 f"CUDA unavailable ({c.reason}). CPU checks remain available."
             )
@@ -548,6 +556,9 @@ class App:
             f"{c.violations} violations every time)\n{c.candidates:,} candidate pairs: the GPU proved {c.proved_clear:,} far "
             f"enough apart,\n{c.sent_back:,} went back to the CPU in double precision"
         )
+        panel.scan_summary(self, "UPDATED", "RESULTS MATCH", f"Whole plant   /   {c.violations} violations",
+                           f"CPU {c.cpu_ms:.2f} ms    /    CUDA filter + CPU {c.cuda_ms:.2f} ms",
+                           f"{c.candidates:,} candidates. Returned to CPU: {c.sent_back:,}")
         log(
             f"cuda: cpu {c.cpu_ms:.2f} ms, cuda {c.cuda_ms:.2f} ms, {c.violations} violations"
         )
@@ -558,7 +569,9 @@ class App:
         self.rows = rows
         self._rows_snapshot = snapshot
         self._list_label = label
-        self.filters.visible = snapshot is not None and bool(rows)
+        self.filters.visible = snapshot is not None and len(rows) > 1
+        # An empty zero-height auto-sized stack can consume the scroll pane in Kit.
+        self.list_box.visible = bool(rows) and not self._detail and not self.inputs.dirty
         self.filter_rows("All")
 
     def filter_rows(self, category):
@@ -569,7 +582,10 @@ class App:
             self._leave_detail(restore=True)
         self.rows_title.text = (f"{self._list_label}   /   {category}   /   {len(indices)} of {len(rows)} pairs"
                                 if self._list_label else "")
+        for key, widget in self.filter_buttons.items():
+            panel.highlight(widget, key == category)
         self.rows_frame.visible = bool(indices)
+        self.rows_frame.height = ui.Pixel(min(220, 46 * len(indices)))
         token = self._rows_token = object()
         self.rows_frame.clear()
         if not indices:
@@ -614,6 +630,7 @@ class App:
         if not self._detail:
             camera = ViewportCameraState(str(self.viewport.camera_path), self.viewport)
             self._return_camera = (tuple(camera.position_world), tuple(camera.target_world), self._lens.Get())
+        self.technical.collapsed = True
         self.overlay.clear()
         self.overlay.rail_visible(False)
         self.inputs.gizmo.clear()
@@ -660,6 +677,7 @@ class App:
         self.compare_button.enabled = self._can_compare()
         self.overlay.clear()
         self.pair_label.text = present.detail_text(r, self._region)
+        panel.paint_detail(self)
         self.legend_label.text = "Overlap only" if self._only else "A blue   /   B yellow"
         if self.mode == "Inspect" and not self._can_compare() and not self._comparison:
             self.legend_label.text += "   /   Inspect only"
@@ -670,7 +688,7 @@ class App:
             part = r["regions"][self._region]
             if self._show_overlap:
                 self.legend_label.text += "   /   Red overlap   /   White interior point"
-                self.overlay.marker(part["point_m"], f"{self._region+1}/{len(r['regions'])}   "
+                self.overlay.marker(part["point_m"], f"Region {self._region+1}/{len(r['regions'])}   "
                                     f"{present.volume(part['overlap_m3'])}")
         elif r.get("pa_m") is not None and r.get("surface_gap_m") is not None:
             color = (.24, .93, .56) if r["verdict"] == "CLEAR" else (1., .73, .19)
@@ -700,9 +718,9 @@ class App:
         self._only, self._show_overlap = not self._only, True
         self._paint_selection()
 
-    def next_region(self):
+    def next_region(self, delta=1):
         if self.selected_row and self.selected_row["regions"]:
-            self._region = (self._region + 1) % len(self.selected_row["regions"])
+            self._region = (self._region + delta) % len(self.selected_row["regions"])
             self._show_overlap = True
             self._paint_selection()
             self.focus()
@@ -710,11 +728,15 @@ class App:
     def measure_column(self, um):
         self._leave_detail()
         self._clear_results()
+        for widget in self.column_buttons.values():
+            panel.highlight(widget, False)
         try:
             sc, sn, row = inspection.column(um)
         except (ValueError, TypeError, OverflowError) as exc:
             self.alert.text = f"Invalid column test    /    {exc}"
             return
+        for value, widget in self.column_buttons.items():
+            panel.highlight(widget, value == um)
         self.gap_field.model.set_value(um)
         self._column = True
         self.view.load(sc)
@@ -726,6 +748,8 @@ class App:
         a, b = self.id_a.model.as_int, self.id_b.model.as_int
         self._restore_plant()
         self._mode("Measure")
+        for widget in self.column_buttons.values():
+            panel.highlight(widget, False)
         self._clear_results()
         try:
             sn = self.inspector.snapshot
@@ -765,6 +789,8 @@ class App:
         self._slider_cancelled = False
         self._editing = True
         self.commit_button.enabled = False
+        if args.selftest:
+            log("slider began", self.inputs.keys.focused())
 
     def _slider_ended(self, _model):
         if self._slider_cancelled:
@@ -825,6 +851,12 @@ class App:
     def _end_summary(self, state):
         f = self.frame
         self._detail_state = state
+        self.end_label.visible = True
+        if state != "Pending release":
+            self.progress.text = ("Ready to commit. Enter or Commit." if self._can_commit() else
+                                  "Select an affected pair below." if self.rows else
+                                  "No change to commit." if self.reply.status == "CLEAR" else
+                                  "Cannot commit. Adjust the target.")
         d = f["delta"]
         self.end_label.text = (
             f"End pose    {f['end_status']}    /    {state}    /    {len(f['affected'])} affected\n"
@@ -864,6 +896,8 @@ class App:
 
     def cancel(self):
         self.overlay.cancel_drag()
+        if args.selftest and self._editing:
+            log("slider interrupted", self.inputs.keys.focused())
         self._slider_cancelled |= self._editing
         self._editing = False
         self._leave_detail(restore=True)
@@ -918,6 +952,7 @@ class App:
             text += f" First affected: {r['status']} #{r['a']} / #{r['b']}"
             if r["surface_gap_m"] is not None and r["required_m"] is not None:
                 text += f", {r['surface_gap_m'] * 1000:.3f} mm of {r['required_m'] * 1000:.0f} mm"
+        self.end_label.visible = True
         self.end_label.text = text
         log(text)
 
@@ -935,6 +970,7 @@ class App:
     def _show(self, reply):
         # A what-if belongs to a single target. Whole-plant results belong to a revision.
         self.end_label.text = ""
+        self.end_label.visible = False
         self.overlay.clear()
         self.commit_button.enabled = self._can_commit()
         self.rev_badge.text = f"REV  {self.demo.revision}   "
@@ -945,22 +981,17 @@ class App:
         offset = demo.rail_offset_mm(xyz)
         value = f"{offset:.3f}" if offset is not None else " / ".join(f"{v:.3f}" for v in xyz)
         self.revision_label.text = f"revision {demo.revision}   committed offset {value} mm"
+        panel.motion_summary(self, reply)
         if reply is None:
-            (
-                self.status_label.text,
-                self.reason_label.text,
-                self.numbers_label.text,
-                self.pair_label.text,
-            ) = ("", "", "", "")
+            self.numbers_label.text = self.pair_label.text = ""
             self.view.set_look("target", None)
             self.view.set_look("stop", None)
             return
-        self.status_label.text = reply.status
-        self.status_label.style = {
-            "font_size": 28,
-            "color": STATUS_COLOUR.get(reply.status, STATUS_COLOUR[""]),
-        }
         self.reason_label.text = ("Path    /    " if reply.command == "preview" else "") + ctl.REASONS[reply.reason]
+        if reply.reason == "near limit":
+            self.reason_label.text = "Clearance limit ahead. Shorten or redirect the move."
+        if reply.limit and reply.status == "BLOCKED":
+            self.reason_label.text += f"  #{reply.limit.a} / #{reply.limit.b}"
         if reply.status == "UPDATED":
             self.reason_label.text += " Preview again before committing."
         numbers = f"{reply.command}, checked against revision {reply.based_on}, {reply.ms:.3f} ms"
@@ -986,10 +1017,12 @@ class App:
                 f"required {limit.required_mm:.3f} mm"
                 + ("" if limit.violating else " (still outside the limit)")
             )
+            # The sweep reports a witness along the path, even when the target is clear.
+            where = "Start gap" if reply.reason == "start violation" else "Path gap"
             self.overlay.measure(
                 limit.point_a,
                 limit.point_b,
-                f"{limit.distance_mm:.3f} mm, required {limit.required_mm:.3f} mm",
+                f"{where} {limit.distance_mm:.3f} mm, required {limit.required_mm:.3f} mm",
                 (0.9, 0.25, 0.25) if limit.violating else (1.0, 0.75, 0.1),
             )
         # The subject is drawn up to three times: committed (always), the requested target,
@@ -1195,6 +1228,8 @@ class App:
             "23,794 of them reached the exact query",
             "0 violations",
         )
+        shows("clean verdict", self.scan_status, "CLEAR")
+        self.look("Outside")
         shot("01_clean_outside")
         self.look("Level 4 open")
         shot("02_clean_level4")
@@ -1205,6 +1240,7 @@ class App:
         self.open("injected")
         self.check_plant()
         shows("4.1-3", self.plant_label, "12 violations")
+        shows("plant verdict", self.scan_status, "BLOCKED", "12 violations")
         expect("rows in the list", len(self.rows), 12)
         shot("03_injected_list")
         for step, k, status, name_a, name_b, gap in (
@@ -1260,7 +1296,8 @@ class App:
         for start, end, clear in ((.07, .23, False), (.23, .09, True)):
             drive(ui_test.emulate_mouse_drag_and_drop(slider_point(start), slider_point(end)))
             frames(5)
-            log("slider release", slider.model.as_float, self.end_label.text, self.inputs.busy, self.inputs.dirty)
+            log("slider release", slider.model.as_float, self.end_label.text, self.inputs.busy, self.inputs.dirty,
+                self.alert.text, self.inputs.keys.focused())
             expect("slider settled", self._rows_snapshot is not None, True)
             expect("permission after slider release", self.commit_button.enabled, clear)
             expect("slider preview only", self.demo.revision, 0)
@@ -1282,7 +1319,7 @@ class App:
             self.pair_label,
             f"#{limit.a} slab / #{limit.b} hookup: 25.005 mm, required 25.000 mm (still outside the limit)",
         )
-        self.end_pose_only()
+        click(self.end_button)
         shows("4.3-3", self.end_label, "End pose alone at 1000 mm: 0 violations")
         shot("06_move_1000_blocked")
         self.look("Machine from above")

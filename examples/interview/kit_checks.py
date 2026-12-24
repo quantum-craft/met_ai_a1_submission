@@ -50,6 +50,10 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     app.show_row(0)
     shows("stairs", app.pair_label, "880.659 L", "Region 1 of 3", "Interior XYZ")
     geometry()
+    expect("detail replaces results", (app.list_box.visible, app.detail_box.visible), (False, True))
+    shows("magnitude", app.metric, "880.659 L")
+    shows("first location", app.locations[0][0], "1.750000")
+    shows("verdict", app.verdict, "BLOCKED")
     shot("20_stairs")
     app.isolate()
     expect("context shows background", app.view._isolated, False)
@@ -59,6 +63,10 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     expect("overlap isolated", app.view._only, True)
     click(app.region_button)
     shows("second region", app.pair_label, "Region 2 of 3")
+    shows("second card", app.secondary, "Region 2 of 3")
+    click(app.previous_button)
+    shows("previous card", app.secondary, "Region 1 of 3")
+    click(app.region_button)
     geometry()
     shot("21_overlap_only")
     app.toggle_intersection()
@@ -105,7 +113,9 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     for um, margin, verdict, name in ((24999, "-1.000", "BLOCKED", "24_column_short"),
                                        (25000, "+0.000", "CLEAR", "27_column_equal"),
                                        (25001, "+1.000", "CLEAR", "25_column_clear")):
-        app.measure_column(um)
+        click(app.column_buttons[um])
+        shows("margin", app.secondary, margin)
+        shows("column verdict", app.verdict, verdict)
         no_mesh()
         shows("column", app.pair_label, f"Margin {margin} um", verdict)
         shot(name)
@@ -120,7 +130,10 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     click(app.tabs["Inspect"])
     expect("inspect tab", app.mode, "Inspect")
     expect("return to committed plant", (len(app.rows), app.demo.revision), (12, 0))
+    click(app.tabs["Edit"])
+    expect("injected edit preserves machine", app.mode, "Layout")
     click(app.tabs["Move"])
+    app.open_subject("move")
     expect("move tab", app.mode, "Move")
     app.go(215.)
     expect("target details", len(app.rows), 14)
@@ -136,6 +149,8 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     no_mesh()
     expect("endpoint clear", (len(app.rows), app.frame["end_status"]), (0, "CLEAR"))
     expect("path blocked", (app.reply.status, app.commit_button.enabled), ("BLOCKED", False))
+    shows("blocked path", app.path_label, "BLOCKED", "184.995")
+    shows("clear target", app.end_status, "CLEAR")
     app.commit()
     app.cancel()
     expect("cancel", (app.demo.revision, app.motion.target_id), (0, None))
@@ -159,9 +174,12 @@ def workspace_checks(app, expect, shows, shot, frames, click):
 def layout_checks(app, expect, shows, shot, frames, click):
     """A clear endpoint can authorize a layout edit but never a physical move."""
     app.open("injected")
+    shows("no stale result", app.scan_status, "READY")
     initial = {(r["a"], r["b"]) for r in app.demo.check_plant().rows}
     expect("injected plant", (len(initial), (11496, 13692) in initial), (12, True))
-    click(app.tabs["Layout"])
+    click(app.scan_building)
+    app.show_row(0)
+    click(app.fix_button)
     expect("layout subject", (app.mode, app.demo.scenario.name, app.demo.members()),
            ("Layout", "injected", (13692,)))
     shows("endpoint only", app.scenario_label, "Path not checked")

@@ -27,6 +27,7 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
         frames(5)
         expect("field received text", a.fields[axis].model.as_string, text)
         expect("draft cannot be committed", a.commit_button.enabled, False)
+        expect("draft hides old result", a.motion_card.visible, False)
 
     def project(p):
         q = a.viewport.world_to_ndc.Transform(Gf.Vec3d(*map(float, p)))
@@ -39,6 +40,7 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
         frames(4)
 
     def accept_target(xyz, path, end_count):
+        expect("measured target shows result", a.motion_card.visible, True)
         expect("coordinates", c.coords.mm, xyz)
         expect("endpoint", (a.reply.status, len(a.rows)), (path, end_count))
         expect("motion target", a.frame["xyz_mm"], xyz)
@@ -89,6 +91,7 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
     mouse(MouseEventType.LEFT_BUTTON_UP)
     expect("interrupt discards late release", (a.frame, a.commit_button.enabled), (None, False))
 
+    a.key_tools.collapsed = False
     click(a.step_buttons[1])
     press(Key.RIGHT)
     expect("one micrometre", c.coords.um, (1, 0, 0))
@@ -112,6 +115,7 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
     expect("repeat settled", (a._rows_snapshot is not None, a.commit_button.enabled), (True, True))
     press(Key.ESCAPE)
     click(a.step_buttons[10000])
+    a.key_tools.collapsed = True
     press(Key.PAGE_DOWN)
     expect("page down", c.coords.um, (0, 0, -10000))
     press(Key.PAGE_UP)
@@ -163,6 +167,11 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
     press(Key.ESCAPE)
     a.go(215.)
     a.show_row(0)
+    press(Key.ENTER)
+    expect("detail never commits", (a._detail, a.demo.revision), (True, 0))
+    press(Key.ESCAPE)
+    expect("back preserves target", (a._detail, a.frame["xyz_mm"]), (False, (215., 0., 0.)))
+    a.show_row(0)
     a.go(190.)
     a.go(1000.)
     expect("old overlap gone", bool(a.stage.GetPrimAtPath("/World/Inspection")), False)
@@ -199,6 +208,8 @@ def move_checks(a, expect, shows, shot, frames, click, drive):
     a.open("instrument")
     key(Key.UP, Event.KEY_RELEASE)
     expect("release after switch", (a.frame, c.busy, c.coords.um), (None, False, (0, 0, 0)))
+    press(Key.W)
+    expect("W activates XYZ", c.handles, True)
     click(a.xyz_button)
     for xyz in ((0., 0., -50.), (0., 0., 50.), (50., 50., 50.)):
         for field, value in zip(a.fields, xyz):

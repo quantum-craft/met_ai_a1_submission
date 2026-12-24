@@ -465,6 +465,19 @@ class Overlay:
     def clear(self) -> None:
         self._root.clear()
 
+    @staticmethod
+    def _callout(text, colour, dark):
+        """Centre the caption above its witness. Outline it against bright meshes."""
+        # Keep long gap labels narrow in a portrait or docked viewport.
+        lines = text.replace("   SHORT ", "\nSHORT ").replace(", required ", "\nRequired ").splitlines()
+        for width, ink in ((5, dark), (2, colour)):
+            sc.Line([0, 0, 0], [0, 28, 0], color=ink, thickness=width)
+        for i, line in enumerate(reversed(lines)):
+            y = 50 + 36 * i
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (0, 0)):
+                with sc.Transform(transform=sc.Matrix44.get_translation_matrix(dx, y + dy, 0)):
+                    sc.Label(line, color=dark if dx or dy else colour, size=19, alignment=ui.Alignment.CENTER)
+
     def marker(self, point, text: str) -> None:
         """Place the dot at the reported point and draw a screen-sized leader."""
         self.clear()
@@ -478,28 +491,25 @@ class Overlay:
         with self._root:
             with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*p.tolist())):
                 with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
-                    for colour, width in ((dark, 4), (white, 2)):
-                        sc.Line([0, 0, 0], [26, 32, 0], color=colour, thickness=width)
-                        sc.Line([26, 32, 0], [56, 32, 0], color=colour, thickness=width)
+                    self._callout(text, white, dark)
                     sc.Points([[0, 0, 0]], colors=[dark], sizes=[15])
                     sc.Points([[0, 0, 0]], colors=[white], sizes=[10])
-                    for offset, colour in ((1, dark), (0, white)):
-                        with sc.Transform(transform=sc.Matrix44.get_translation_matrix(50 + offset, 48 - offset, 0)):
-                            sc.Label(text, color=colour, size=18, alignment=ui.Alignment.CENTER)
 
     def measure(self, point_a, point_b, text: str, rgb=(1.0, 0.85, 0.1)) -> None:
         """A line between two world points with a label at its middle."""
         colour = ui.color(*rgb)
+        dark = ui.color(0.02, 0.04, 0.08)
         a, b = [float(x) for x in point_a], [float(x) for x in point_b]
         mid = [(x + y) / 2 for x, y in zip(a, b)]
         self._root.clear()
         with self._root:
+            sc.Line(a, b, color=dark, thickness=5)
             sc.Line(a, b, color=colour, thickness=3)
+            sc.Points([a, b], colors=[dark, dark], sizes=[14, 14])
             sc.Points([a, b], colors=[colour, colour], sizes=[10, 10])
             with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*mid)):
                 with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
-                    with sc.Transform(transform=sc.Matrix44.get_translation_matrix(0, 28, 0)):
-                        sc.Label(text, color=colour, size=22, alignment=ui.Alignment.CENTER)
+                    self._callout(text, colour, dark)
 
     def destroy(self) -> None:
         self.remove_rail()

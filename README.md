@@ -4,6 +4,13 @@
 
 **可執行範圍**　可重跑拖曳路徑、批次換位、指定物件間隙、支柱群半徑、全廠政策與正體積稽核。用 `details` 查看全部 12 筆政策違規的位置與量值，或用 `structure` 直接查看樓梯與機台的三個交區。另有 Isaac Sim 視窗，可點選交區、比較方案、拖曳與量測。執行範圍見[需求對照](docs/需求對照.md)。
 
+| 1 Edit · 即時拖曳與換位 | 2 Measure · 精密間隙 | 3 Inspect · 全廠檢查 |
+|---|---|---|
+| ![搬運途中受阻，終點合格](docs/fig/edit.png) | ![設備與支柱的最近點和實測間隙](docs/fig/measure.png) | ![樓梯與機台的三個交區](docs/fig/inspect.png) |
+| 搬運 1,000 mm，終點 CLEAR，路徑 BLOCKED，禁止提交。 | 要求 25 mm，實測 25.001 mm，餘裕 1 µm，判定 CLEAR。 | 樓梯與機台共重疊 880.659 L，白點標示第一區內點。 |
+
+三張圖取自 Isaac Sim 視窗自測。重現步驟見[展示操作手冊 §4](docs/展示操作手冊.md)。
+
 ## 免編譯核對三個情境
 
 有 Python 3.12 即可從根目錄執行下列命令。它使用標準庫讀取隨附的量測檔，重算四組換位的 P50 與 P95、核對 25 mm 前後各 1 µm 的判定，並用組合數驗算八組固定場景。萬件中有 100 件聚在一起，應有 4,950 對交疊。任一檢查失敗會傳回非零結束碼。
@@ -34,9 +41,9 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 - **只用 CPU**　可將上方建置行改為 `.\build.bat -DFABCLASH_CUDA=OFF`。不需 Isaac Sim。若要恢復 CUDA，請明確加上 `-DFABCLASH_CUDA=ON` 更新 CMake 快取。
 - **實體計量**　[requirements.txt](requirements.txt) 安裝 `manifold3d==4.0.0`（Apache-2.0），採用 CPU 的 Mesh64 布林運算。單純距離查詢不載入這個模組。無法載入時，需布林的位置和體積會保留原因與複核狀態。
 - **選配 CUDA**　預設會探測 CUDA 編譯器。啟用時需要相容的驅動、GPU、Toolkit 與 MSVC，預設為本機 GPU 編譯。GPU 只協助篩選，主要幾何運算在 CPU。
-- **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節進入 Inspect、Move、Layout、Measure。若要直接操作三維平移，把 `clean` 改為 `move`，按 `XYZ handles`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
+- **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節選擇 `1 Edit`（Move 或 Layout）、`2 Measure`（精密間隙）、`3 Inspect`（全廠）。點一筆違規即可看 MAGNITUDE 與 LOCATION，按 F 聚焦，Esc 返回。若要直接操作三維平移，把 `clean` 改為 `move`，按 W 或 `XYZ (W)`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
 
-**試一次設計換位**　在 `Inspect` 按 `11 design errors`，再切到 `Layout`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
+**試一次設計換位**　在 `Inspect` 按 `11 design errors`，按 `Equipment x building`，點唯一一筆違規，再按 `Edit layout`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
 
 ## 驗證三個情境
 

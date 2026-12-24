@@ -137,3 +137,75 @@ def camera_for(r, *, close=False, region=0):
     else:
         return None
     return aim + back * direction, aim
+
+
+def _short_name(name, fallback):
+    """The full asset tag remains in the technical detail, next to the same ID."""
+    tag = name or fallback
+    if tag.startswith(("tool_small_", "tool_big_")):
+        return "Machine"
+    if tag.startswith("precision_") or tag == "precision":
+        return "Precision tool"
+    return tag.replace("_", " ").capitalize()
+
+
+def evidence_points(r, index=0):
+    """Return only verified evidence, in A/B order for a measured gap."""
+    if not r.get("complete"):
+        return ()
+    if r.get("regions"):
+        return (r["regions"][index]["point_m"],)
+    if r.get("pa_m") is None or r.get("surface_gap_m") is None:
+        return ()
+    if r["point_kind"] == "contact":
+        return (r["pa_m"],)
+    return (r["pa_m"], r["pb_m"])
+
+
+def evidence_card(r, index=0):
+    """Format a selected row, using its verdict, never rounded display values.
+
+    Location holds zero, one or two world XYZ points in metres.
+    Incomplete rows may retain provisional surface points. Do not show those.
+    """
+    a = _short_name(r.get("name_a"), "A")
+    b = _short_name(r.get("name_b"), "B")
+    card = dict(title=f"#{r['a']} {a}  /  #{r['b']} {b}",
+                status=r.get("verdict", "REVIEW"), metric="Unavailable",
+                metric_label="Measurement", secondary="", location=evidence_points(r, index), note="")
+    upper = r.get("volume_upper_m3")
+    if upper is not None:
+        # Formatting with a fixed number of digits could round an upper bound down.
+        card["note"] = f"Volume unresolved. Upper bound {upper} m3"
+    if not r.get("complete"):
+        card["status"] = "REVIEW" if "complete" in r else "PENDING"
+        reason = (r.get("reason") or "Awaiting measurement").replace("_", " ")
+        card["secondary"] = reason[0].upper() + reason[1:]
+        return card
+    if card["status"] == "NOT_APPLICABLE":
+        card["note"] = "Measurement only. No applicable rule."
+    if r.get("regions"):
+        regions = r["regions"]
+        part = regions[index]
+        kind = "reserved space" if r["quantity"] == "reserved_space" else "material"
+        card.update(metric=volume(r["overlap_m3"]), metric_label=f"Total {kind} overlap",
+                    secondary=f"Region {index+1} of {len(regions)}    {volume(part['overlap_m3'])}")
+    elif r.get("surface_gap_m") is not None:
+        gap = r["surface_gap_m"] * 1000
+        contact = r["point_kind"] == "contact"
+        card.update(metric=f"{gap:.3f} mm" if gap == 0 or gap >= .001 else f"{gap*1000:.4g} um",
+                    metric_label="Contact gap" if contact else "Measured gap")
+        required, margin = r.get("required_m"), r.get("margin_m")
+        if required is not None:
+            card["secondary"] = f"Required {required*1000:g} mm"
+            if margin is not None:
+                if abs(margin) < .001:
+                    delta = f"Margin {margin*1e6:+.3f} um"
+                elif margin < 0:
+                    delta = f"Short {r['shortfall_m']*1000:.3f} mm"
+                else:
+                    delta = f"Margin {margin*1000:+.3f} mm"
+                card["secondary"] += "    " + delta
+        if contact and not card["note"]:
+            card["note"] = "Contact allowed" if card["status"] == "CLEAR" else "Contact prohibited"
+    return card
