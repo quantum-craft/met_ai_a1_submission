@@ -4,7 +4,7 @@ Display only.  Nothing in this file is read back into the engine: poses come in 
 controller's float64 matrices and are written out, never the other way round.
 
 How the plant is drawn
-    * Every asset is one UsdGeom.Mesh.  The 25,000 static objects are instances of those
+    * Prototypes are shared by asset, material class and rotation. Static objects are instances of those
       meshes in a single PointInstancer, which keeps the stage small and the frame rate
       high.
     * A PointInstancer is less precise than the engine.  Positions are single precision.
@@ -89,6 +89,8 @@ class PlantView:
         self.model = None
         self._instancer = None
         self._subject = set()  # ids drawn individually instead of by the instancer
+        self._selected_roots = set()
+        self._volume_ids = set()
         self._pair = set()  # the same, for the highlighted pair
         self._alternative = {}  # id -> low z at its alternative pose
         self._only = False  # intersection without context
@@ -123,13 +125,17 @@ class PlantView:
         poses = (np.stack([editor.transform(i) for i in range(n)])
                  if editor is not None else np.stack(m.xf))
         rotation = poses[:, :3, :3]
-        turned = np.abs(rotation - np.eye(3)).max(axis=(1, 2)) > 1e-12
-        prototype = {}  # (asset, rotation or None) -> index in the instancer
+        self._volume_ids = {i for i, c in enumerate(m.cls) if c == VOLUME_CLASS}
+        turned = (rotation != np.eye(3)).any(axis=(1, 2))
+        # The same mesh can stand for a column, a machine and an invisible
+        # work area. Reuse only when the material and orientation also agree.
+        # USD paths use internal numbers, never untrusted asset names.
+        prototype = {}
         targets = []
         proto_index = np.empty(n, dtype=np.int32)
         rounding = 0.0  # worst vertex displacement from storing vertices in single precision
         for i in range(n):
-            key = (m.mesh[i], rotation[i].tobytes() if turned[i] else None)
+            key = (m.mesh[i], m.cls[i], rotation[i].tobytes() if turned[i] else None)
             if key not in prototype:
                 prototype[key] = len(prototype)
                 mesh, off = self._mesh(f"/World/Plant/Assets/A{len(prototype) - 1}", m.mesh_names[m.mesh[i]],
@@ -164,6 +170,9 @@ class PlantView:
         self._isolated = False
         self._cut = None
         editor = scenario.editor
+        self._selected_roots = set(scenario.subject)
+        if scenario.anchor is not None:
+            self._selected_roots.add(scenario.anchor)
         self._subject = {i for root in scenario.subject for i in editor.assembly_members(root)}
         poses = {i: editor.transform(i) for i in self._subject}
         for group, look in (("committed", "committed"), ("target", "clear"), ("stop", "stop")):
@@ -183,12 +192,19 @@ class PlantView:
         if not ids:
             return
         poses = np.stack([scenario.editor.transform(i) for i in ids])
-        if not np.array_equal(poses[:, :3, :3], self._rotations[ids]):
-            # Orientations are baked into prototype vertices. A future rotation
-            # command cannot be shown by changing the translations alone.
+        # A rigid translation of an already rotated member can round its
+        # rotation by a few ulps. Keep the baked prototype in that case.
+        # Always compare against the *baked* matrix, never the last update.
+        delta = poses[:, :3, :3] - self._rotations[ids]
+        if np.max(np.abs(delta)) > 1e-12:
             self.load(scenario)
             return
         pos, errors, lo, hi = _placement_data(self.model, ids, poses)
+        if np.any(delta):
+            # ||delta @ v|| <= ||delta||_F * ||v||. Include this extra
+            # displacement in the static display bound, even on large meshes.
+            extent = np.array([self.model.meshes[self.model.mesh[i]].max_abs for i in ids])
+            errors += np.linalg.norm(delta, axis=(1, 2)) * np.sqrt(3.) * extent
         self._positions[ids], self._errors[ids] = pos, errors
         self._box_lo[ids], self._box_hi[ids] = lo, hi
         self.display_error_mm = float(self._errors.max() + self._vertex_error) * 1000.0
@@ -320,6 +336,10 @@ class PlantView:
     def _outline(self, i):
         """Mark a keep-out zone with its actual crease edges, without face diagonals."""
         v, t = self.model.meshes[self.model.mesh[i]].geometry()
+        # The outline is an optional visual cue. Never build an unbounded
+        # second triangle mesh for a dense imported work volume.
+        if len(t) > 4096:
+            return
         xyz = v[t]
         normals = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
@@ -329,10 +349,11 @@ class PlantView:
                 key = min(a, b), max(a, b)
                 edges.setdefault(key, []).append(normal)
         lines = [edge for edge, n in edges.items() if len(n) != 2 or n[0] @ n[1] < 0.999]
-        if lines:
+        if 0 < len(lines) <= 1024:
             # A single display mesh avoids Kit's unsupported ribbon curve
             # fallback. Its edge thickness is purely a drawing convention.
-            verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], .0075, seg=6)
+            radius = min(.0075, float(np.ptp(v, axis=0).min()) * .01)
+            verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], radius, seg=6)
                                         for a, b in lines)
             self._triangles(f"/World/pair/o{i}/Outline", verts, faces, "access")
 
@@ -358,6 +379,59 @@ class PlantView:
         self._cut = z
         self._apply_visibility()
 
+    def frame(self, ids=None, *, poses=None, direction=None, aspect=1., fov_ratio=1.,
+              offset=None, avoid_blockers=False):
+        """Return a world eye and target for the plant, one body, or a set of IDs.
+
+        Bounds come from the committed poses or the queried pair at its preview
+        poses. fov_ratio is the default horizontal aperture / focal length.
+        offset is a temporary translation in metres, e.g. an active XYZ drag.
+        This reads no vertex or placement back from the lower-precision USD stage.
+        """
+        if ids is None and poses is not None:
+            ids = list(poses)
+        if ids is None:
+            low, high = self._box_lo, self._box_hi
+        else:
+            ids = [int(ids)] if isinstance(ids, (int, np.integer)) else list(ids)
+            if poses is None:
+                low, high = self._box_lo[ids], self._box_hi[ids]
+            else:
+                transforms = np.stack([poses[i] for i in ids])
+                _, _, low, high = _placement_data(self.model, ids, transforms)
+        lo, hi = low.min(axis=0), high.max(axis=0)
+        target = .5 * (lo + hi)
+        if offset is not None:
+            target += np.asarray(offset, dtype=float)
+        # Fit a sphere inside both planes of the narrower field of view.
+        # A selected object also needs room for the XYZ arrows and their labels.
+        radius = .5 * np.linalg.norm(hi - lo)
+        if avoid_blockers:
+            radius = max(radius, float((hi - lo).max()))
+        tangent = .5 * fov_ratio / max(1., aspect)
+        distance = max(.2, 1.12 * radius * np.hypot(1., tangent) / tangent)
+        if direction is None:
+            direction = (1.2, -1.8, 1.35)
+        ray = np.array(direction, dtype=float)
+        if not ray[:2].any():  # avoid singular look-at with Z-up
+            ray[1] = -.01
+        ray *= distance / np.linalg.norm(ray)
+        eye = target + ray
+        if avoid_blockers:
+            # Try several azimuths only when explicitly framing an edit.
+            # Do not ray-test the whole plant on every mouse movement.
+            best = self.blockers(eye, target)
+            for angle in (90, -90, 180, 45, -45, 135, -135):
+                if best == 0:
+                    break
+                c, s = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+                x, y, z = ray
+                candidate = target + np.array([c*x - s*y, s*x + c*y, z])
+                count = self.blockers(candidate, target)
+                if count < best:
+                    eye, best = candidate, count
+        return eye, target
+
     def blockers(self, eye, target) -> int:
         """How many drawn objects stand between two points.
 
@@ -378,12 +452,11 @@ class PlantView:
         self._apply_visibility()
 
     def _apply_visibility(self) -> None:
-        m = self.model
         off = self._subject | self._pair | set(self._alternative)
         if self._cut is not None:
             off.update(np.flatnonzero(self._low_z >= self._cut).tolist())
         if not self._volumes:
-            off.update(i for i, c in enumerate(m.cls) if c == VOLUME_CLASS)
+            off.update(self._volume_ids)
         self._hidden = off
         self._instancer.CreateInvisibleIdsAttr(Vt.Int64Array(sorted(off)))
         rest = "invisible" if self._isolated or self._only else "inherited"
@@ -394,7 +467,7 @@ class PlantView:
             if group == "pair":
                 continue
             hide = (self._isolated or self._only or i in self._pair
-                    or (m.cls[i] == VOLUME_CLASS and not self._volumes))
+                    or (i in self._volume_ids and not self._volumes and i not in self._selected_roots))
             if group == "alternative":
                 hide |= self._cut is not None and self._alternative[i] >= self._cut
             else:

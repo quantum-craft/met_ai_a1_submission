@@ -31,10 +31,10 @@ class Inspector:
             raise RuntimeError("open a scenario before inspecting it")
         self._demo = demo
         self._scenario = sc
-        # Only these generated scenarios declare unions of positive parts.
+        # Only the generated fixtures declare unions of overlapping positive parts.
         self._snapshot = fc.measurement_snapshot(
-            sc.editor, model=sc.model, scene_id=sc.name, strict=False,
-            assembly_meshes=range(len(sc.model.meshes)))
+            sc.editor, model=sc.model, scene_id=sc.name, strict=sc.external,
+            assembly_meshes=() if sc.external else range(len(sc.model.meshes)))
 
     @property
     def snapshot(self):
@@ -45,6 +45,10 @@ class Inspector:
 
     def scan(self, scope="all"):
         return fc.plant_details(self.snapshot, scope=scope)
+
+    def measure_pair(self, a, b):
+        """Measure either a violation or a passing pair on this committed revision."""
+        return fc.measure_interference(self.snapshot, a, b)
 
     def compare(self):
         """Restore the original machine transform on a detached endpoint only."""

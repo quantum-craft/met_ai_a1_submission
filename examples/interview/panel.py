@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import omni.ui as ui
 
 import presentation as p
-import repairs
+from plant_tools import PlantTools, guarded_field
 from coordinates import STEPS_UM
 
 ACTIVE = 0xFF875F18
@@ -61,7 +61,6 @@ def placement(app):
         app.frame_button = button("Focus  (F)", inputs.focus)
     app.repair_tools = strip(29)
     with app.repair_tools:
-        app.try_example = button("Try example", app.try_placement)
         app.return_list = button("Review list", lambda: app.switch_mode("Inspect"))
         app.return_list.tooltip = "Discard any uncommitted preview and recheck the whole plant"
     app.offset_label = caption(color=p.CYAN, size=13)
@@ -119,22 +118,27 @@ def input_tools(app):
 
 
 def measure(app):
-    caption("Column clearance   /   Required 25 mm", p.CYAN)
-    app.column_buttons = {}
+    caption("Committed geometry   /   local # IDs", p.CYAN)
     with strip(29):
-        for gap in (24999, 25000, 25001):
-            app.column_buttons[gap] = button(f"{gap/1000:.3f} mm", lambda n=gap: app.measure_column(n))
-    with strip():
-        ui.Label("Gap (um)", width=71)
-        app.gap_field = ui.IntField()
-        button("Measure gap", lambda: app.measure_column(app.gap_field.model.as_int))
-    with strip():
-        ui.Label("Plant IDs", width=71)
-        app.id_a, app.id_b = ui.IntField(), ui.IntField()
-        button("Measure IDs", app.measure_ids, width=104)
-    for field in (app.gap_field, app.id_a, app.id_b):
-        field.model.add_begin_edit_fn(app.inputs.begin_field)
-        field.model.add_end_edit_fn(app.inputs.end_field)
+        ui.Label("A", width=12)
+        app.id_a = guarded_field(app, ui.IntField())
+        ui.Label("B", width=12)
+        app.id_b = guarded_field(app, ui.IntField())
+        app.measure_now = button("Measure IDs", app.measure_ids, width=104)
+    app.measure_names = caption(color=p.MUTED, size=13)
+    app.column_example = ui.CollapsableFrame("Example only   /   25 mm column", collapsed=True, height=0)
+    app.column_buttons = {}
+    with app.column_example:
+        with ui.VStack(height=0, spacing=4):
+            with strip(29):
+                for gap in (24999, 25000, 25001):
+                    app.column_buttons[gap] = button(f"{gap/1000:.3f} mm", lambda n=gap: app.measure_column(n))
+            with strip():
+                ui.Label("Gap (um)", width=71)
+                app.gap_field = guarded_field(app, ui.IntField())
+                button("Measure gap", lambda: app.measure_column(app.gap_field.model.as_int))
+    for widget in (app.id_a, app.id_b):
+        widget.model.add_value_changed_fn(app.measure_draft)
 
 
 def detail(app):
@@ -221,7 +225,8 @@ def build(app):
                 with ui.VStack(height=0, spacing=6):
                     app.inspect_bar = ui.VStack(height=0, spacing=4)
                     with app.inspect_bar:
-                        with strip():
+                        app.sample_bar = strip()
+                        with app.sample_bar:
                             button("As designed", lambda: app.open_scan("clean")).tooltip = "Reload clean example"
                             app.inject_button = button("11 design errors", lambda: app.open_scan("injected"))
                             app.inject_button.tooltip = "Reload injected example. Discards current edits."
@@ -234,6 +239,11 @@ def build(app):
                     app.measure_bar = ui.VStack(height=0, spacing=4)
                     with app.measure_bar:
                         measure(app)
+                    app.pick_samples = strip()
+                    with app.pick_samples:
+                        button("Example: Machine + 15", lambda: app.open("move", placement="Move"))
+                        button("Stair #13692", lambda: app.open("injected", placement="Layout"))
+                    app.tools = PlantTools(app)
                     app.motion_summary = ui.VStack(height=0, spacing=4)
                     with app.motion_summary:
                         app.motion_card = ui.VStack(height=0)
@@ -272,6 +282,18 @@ def build(app):
                                     with strip(24):
                                         for category in categories:
                                             app.filter_buttons[category] = button(category, lambda c=category: app.filter_rows(c))
+                        app.result_search = strip()
+                        with app.result_search:
+                            app.result_query = guarded_field(app, ui.StringField())
+                            app.result_query.tooltip = "Filter by source ID, role or #number"
+                            button("Find", app.find_results, width=56)
+                            button("Reset", app.reset_filter, width=58)
+                        app.pager = strip()
+                        with app.pager:
+                            app.prev_page = button("Prev", lambda: app.go_page(app.page_no - 1))
+                            app.page_field = guarded_field(app, ui.IntField())
+                            app.go_button = button("Go", lambda: app.go_page(app.page_field.model.as_int))
+                            app.next_page = button("Next", lambda: app.go_page(app.page_no + 1))
                         app.rows_frame = ui.ScrollingFrame(height=200,
                             horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF)
                     app.end_tools = ui.VStack(height=0, spacing=4)
@@ -299,16 +321,15 @@ def build(app):
 
 def mode(app, name):
     app.mode = name
-    task = "Edit" if app.placing else name
+    task = "Edit" if app.placing or name == "Pick" else name
     app.heading.text = {"Edit": "01    Live editing", "Measure": "02    Precision clearance",
                         "Inspect": "03    Plant inspection"}[task]
     app.tabs["Edit"].tooltip = "Open the move and layout tools"
-    app.repair_tools.visible = name == "Layout" and app.demo.scenario.name == "injected"
-    if app.repair_tools.visible:
-        xyz = repairs.example(app.demo)
-        app.try_example.visible = xyz is not None
-        app.try_example.text = "Try example"
-        app.return_list.text = "Review list"
+    app.repair_tools.visible = name == "Layout"
+    app.return_list.text = "Review list"
+    app.examples.visible = not app.demo.scenario.external
+    app.sample_bar.visible = not app.demo.scenario.external
+    app.column_example.visible = not app.demo.scenario.external
     app.inject_button.text = ("Reload errors" if app.demo.scenario.name == "injected"
                               and app.demo.revision else "11 design errors")
     app.commit_button.text = "Commit layout" if name == "Layout" else "Commit"
@@ -328,6 +349,11 @@ def layout(app):
     app.move_bar.visible = app.input_tools.visible = app.motion_summary.visible = edit
     app.motion_card.visible = app.end_tools.visible = edit and not app.inputs.dirty
     app.measure_bar.visible = app.mode == "Measure"
+    app.tools.file.visible = scan and not detail and not app._comparison
+    app.pick_samples.visible = app.mode == "Pick" and not app.demo.scenario.external
+    app.tools.finder.visible = (not detail or app.mode == "Measure") and not app._comparison and not app._column
+    if app.mode == "Pick":
+        app.tools.finder.collapsed = False
     app.cameras.visible = not detail and app.mode != "Measure"
     app.list_box.visible = bool(app.rows) and not detail and app.mode != "Measure" and not app.inputs.dirty
     app.scan_result.visible = scan and not detail
@@ -348,11 +374,11 @@ def repair_actions(app):
         return
     notes = []
     for side, widget, pick in zip("AB", (app.edit_a, app.fix_button), picks):
-        widget.enabled = pick.kind != "fixed"
-        primary = pick.body in repairs.EXAMPLES or pick.kind == "restore"
+        widget.enabled = pick.kind != "fixed" and (pick.kind != "restore" or app.mode == "Inspect")
+        primary = widget.enabled
         highlight(widget, primary)
         if pick.kind == "restore":
-            widget.text = "Preview restore"
+            widget.text = "Preview restore" if widget.enabled else "Use Inspect"
         elif pick.kind == "fixed":
             widget.text = f"{side} fixed"
         else:
@@ -419,9 +445,10 @@ def scan_report(app, label, report):
         note.append(f"{pending} pending")
     if bounded:
         note.append(f"Volume upper bounds only: {bounded}")
+    if app.demo.scenario.external:
+        note.append("Policy scan. Measure checks physical overlap even within contact tolerance.")
     if n:
-        note.append("Select a pair to inspect and adjust." if app.demo.scenario.name == "injected"
-                    and not app._comparison else "Select a pair to see where and how much.")
+        note.append("Select a pair to inspect and adjust." if not app._comparison else "Select a pair to see where and how much.")
     scan_summary(app, status, f"{status}    /    {n} violation{'s' if n != 1 else ''}",
                  f"{label}    /    {report['pose_kind']}",
                  f"{report['objects']:,} objects    /    {report['candidates']:,} exact queries\n"

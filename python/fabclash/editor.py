@@ -115,12 +115,17 @@ class Editor:
     validates membership and translations, then checks the external surroundings
     at each restoration. No edit command accepts individual member placements.
 
+    If supplied, movable_roots is the complete set of permitted assembly roots.
+    This applies to previews and writes, including grouped and batch edits.
+    Omitting it preserves the original API for programmatic scenes.
+
     Thread-safe: every public method takes one lock, so commands are serialised.
     """
 
     def __init__(self, scene: Scene, options: Options | None = None, *,
                  supports: Iterable[tuple[int, int]] = (), strict_assets: bool = True,
-                 assembly_designs: Mapping[int, Mapping[int, np.ndarray]] | None = None):
+                 assembly_designs: Mapping[int, Mapping[int, np.ndarray]] | None = None,
+                 movable_roots: Iterable[int] | None = None):
         self._lock = RLock()
         self._epoch = next(_EPOCHS)
         self._revision = 0
@@ -147,6 +152,9 @@ class Editor:
             self._root[i] = root
             self._groups.setdefault(root, []).append(i)
 
+        self._movable = None if movable_roots is None else frozenset(_integer_id(i) for i in movable_roots)
+        if self._movable is not None and not self._movable.issubset(self._groups):
+            raise ValueError("movable_roots must contain live roots only")
         self._designs = self._copy_designs({} if assembly_designs is None else assembly_designs)
         self._supports = tuple((index(a), index(b)) for a, b in supports)
         self._support_policies: dict[tuple[int, int], Policy | None] = {}
@@ -264,7 +272,10 @@ class Editor:
 
     def _expand(self, targets: Mapping[int, np.ndarray]) -> dict[int, np.ndarray]:
         """Targets for roots -> targets for every member of the assemblies."""
-        return _expand_assemblies(self._scene, self._groups, targets)
+        goals = _expand_assemblies(self._scene, self._groups, targets)
+        if self._movable is not None and any(self._root[i] not in self._movable for i in goals):
+            raise ValueError("cannot move a fixed assembly")
+        return goals
 
     def assembly_members(self, root: int) -> tuple[int, ...]:
         """Read-only membership for a view or a reference scene."""
@@ -422,6 +433,8 @@ class Editor:
             if _integer_id(expected) != self._revision:
                 return self._result("STALE", path_checked=False)
             goals = self.assembly_design(root)
+            if self._movable is not None and root not in self._movable:
+                raise ValueError("cannot restore a fixed assembly")
             changed = False
             for i, pose in goals.items():
                 current = self._scene.transform(i)

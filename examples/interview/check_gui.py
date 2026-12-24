@@ -16,6 +16,7 @@ SHOTS = """
 25_column_clear 26_drag_detail 27_column_equal 28_riser
 30_xyz_handles 31_xy_drag 32_world_xyz 33_z_review 34_pipe_xyz 39_layout
 40_edit_pair 41_cart 42_restore 43_repaired
+44_workshop 45_measured 46_thousand 47_shortfall 48_crossing 49_target
 """.split()
 
 
@@ -23,7 +24,7 @@ def validate(out: Path, code: int) -> None:
     log = (out / "run.log").read_text(encoding="utf-8", errors="replace")
     failures = ("FAILED", "Traceback (", "ERROR_OUT_OF_DEVICE_MEMORY", "Out of GPU memory", "Rendering failed.",
                 "NGX CreateFeature failed", "vkAllocateMemory failed", "Texture creation failed for the device")
-    done = ("[app] REPAIR CHECKS OK", "[app] MOVE CHECKS OK", "[app] WORKSPACE CHECKS OK", "[app] LAYOUT CHECKS OK",
+    done = ("[app] PLANT CHECKS OK", "[app] REPAIR CHECKS OK", "[app] MOVE CHECKS OK", "[app] WORKSPACE CHECKS OK", "[app] LAYOUT CHECKS OK",
             "[app] SELFTEST STEPS OK")
     if code or any(log.splitlines().count(m) != 1 for m in done) or any(m in log for m in failures):
         raise ValueError(f"Kit exit {code}. Check {out / 'run.log'}")
@@ -41,7 +42,8 @@ def run_checked(directory: str, scenario: str, render_scale: float = 1.0) -> int
     print(f"[app] selftest output: {out}", flush=True)
     app = Path(__file__).with_name("app.py").resolve()
     # Keep any Kit-generated files away from the project directory.
-    command = [sys.executable, "-B", str(app), "--scenario", scenario, "--render-scale", str(render_scale),
+    command = [sys.executable, "-B", str(app), "--plant", str(app.parents[1]/"plants"/"workshop.json"),
+               "--render-scale", str(render_scale),
                "--kit-child", "--selftest", str(out)]
     with (out / "run.log").open("wb") as log:
         result = subprocess.run(command, cwd=out, stdout=log, stderr=subprocess.STDOUT)

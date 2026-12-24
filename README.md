@@ -11,6 +11,23 @@
 
 三張圖取自 Isaac Sim 視窗自測。重現步驟見[展示操作手冊 §4](docs/展示操作手冊.md)。
 
+## 換一座工廠驗證
+
+建置步驟見下方。完成後可直接開啟[外部場景](examples/plants/workshop.json)，也可按[格式說明](docs/場景格式.md)換成自己的三角網格。外部檔案不需要注錯清單、參考解或指定攝影機。
+
+```powershell
+C:\isaacsim\python.bat examples\interview\app.py --plant examples\plants\workshop.json
+```
+
+按 `Check whole plant` 找支柱與儀器的 100 L 交集。點選該列後按 `Edit B`，在 X 位移欄輸入 `2000`（mm），按 `Apply preview`、`Commit layout`。按 `2 Measure` 查看同一對間隙 1,900 mm，回 `3 Inspect` 重查 0 筆。沒有違規時也可在 `Find object` 按來源 ID 搜尋、選 `Edit`，或用 `Set A` 和 `Set B` 指定量測對象。
+
+**萬件驗證**　以下命令在本機產生一座 10 層工廠、打亂物件編號並比對 1,000 筆預期違規。啟動視窗後可核對[清單分頁](docs/fig/plant-list.png)和[精密量測](docs/fig/plant-gap.png)。執行細節和限制見[手冊 §4.10](docs/展示操作手冊.md)。
+
+```powershell
+.\.venv\Scripts\python.exe examples\verify_generality.py --write-plant build\ten-floors.json --output build\check-plant.json
+C:\isaacsim\python.bat examples\interview\app.py --plant build\ten-floors.json
+```
+
 ## 免編譯核對三個情境
 
 有 Python 3.12 即可從根目錄執行下列命令。它使用標準庫讀取隨附的量測檔，重算四組換位的 P50 與 P95、核對 25 mm 前後各 1 µm 的判定，並用組合數驗算八組固定場景。萬件中有 100 件聚在一起，應有 4,950 對交疊。任一檢查失敗會傳回非零結束碼。
@@ -43,7 +60,7 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 - **選配 CUDA**　預設會探測 CUDA 編譯器。啟用時需要相容的驅動、GPU、Toolkit 與 MSVC，預設為本機 GPU 編譯。GPU 只協助篩選，主要幾何運算在 CPU。
 - **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節選擇 `1 Edit`（Move 或 Layout）、`2 Measure`（精密間隙）、`3 Inspect`（全廠）。點一筆違規即可看 MAGNITUDE 與 LOCATION，按 F 聚焦，Esc 返回。若要直接操作三維平移，把 `clean` 改為 `move`，按 W 或 `XYZ (W)`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
 
-**從清單逐筆調整**　`3 Inspect` → `11 design errors` 列出 12 筆。選機台 #13626 與推車 #13833，按 `Edit B  #13833`，用 XYZ 把手拖曳或按 `Try example`。預覽全廠 12 → 10 後按 `Commit layout` → `Review list`。機台與工作區兩筆會一起消失。遇到受限管組，按 `Preview restore` 核對設計圖和實測間隙，再決定提交或取消。其餘操作和範例位移見[手冊 §4.9](docs/展示操作手冊.md)。
+**從清單逐筆調整**　`3 Inspect` → `11 design errors` 列出 12 筆。選機台 #13626 與推車 #13833，按 `Edit B  #13833`，用 XYZ 把手拖曳或在 Y 欄輸入 `1600`（mm）後套用。預覽全廠 12 → 10 後按 `Commit layout` → `Review list`。機台與工作區兩筆會一起消失。遇到受限管組，按 `Preview restore` 核對設計圖和實測間隙，再決定提交或取消。其餘操作和範例位移見[手冊 §4.9](docs/展示操作手冊.md)。
 
 **單獨試樓梯換位**　在 `3 Inspect` 按 `11 design errors` 載入初始案例。若已有修改，按 `Reload errors` 會重置進度，想保留請直接查詢。按 `Equipment x building`，點唯一一筆違規，再按 `Edit B  #13692`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
 

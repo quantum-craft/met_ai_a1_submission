@@ -2,6 +2,18 @@
 import numpy as np
 from pxr import UsdGeom, Usd
 
+# Scripted inputs only. No editor module imports this table.
+EXAMPLES = {
+    13692: (4000, 0, 0),          # machine by the stairs
+    13833: (0, 1600, 0),          # one cart affects both a tool and its workspace
+    13620: (200, 0, 0),           # restore the service gap
+    12579: (5000, 0, 0),          # pump below a precision tool
+    13625: (200, 0, 0),           # crate touching a tool
+    25483: (-15000, 1650, 0),     # stage a duplicate, never delete it
+    25484: (0, 1600, 0),          # escape route
+    25485: (0, 1600, -1000),      # also lower the suspended box
+}
+
 HIT = "/World/Inspection/Intersection"
 
 
@@ -110,6 +122,7 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     shows("volume bound", app.pair_label, "Thin overlap unresolved")
     click(app.tabs["Measure"])
     expect("measure tab", app.mode, "Measure")
+    app.column_example.collapsed = False
     for um, margin, verdict, name in ((24999, "-1.000", "BLOCKED", "24_column_short"),
                                        (25000, "+0.000", "CLEAR", "27_column_equal"),
                                        (25001, "+1.000", "CLEAR", "25_column_clear")):
@@ -131,7 +144,8 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     expect("inspect tab", app.mode, "Inspect")
     expect("return to committed plant", (len(app.rows), app.demo.revision), (12, 0))
     click(app.tabs["Edit"])
-    expect("injected edit preserves machine", app.mode, "Layout")
+    expect("no implicit machine", app.mode, "Pick")
+    app.edit_body(13692, layout=True)
     click(app.tabs["Move"])
     app.open_subject("move")
     expect("move tab", app.mode, "Move")
@@ -195,7 +209,9 @@ def repair_checks(app, expect, shows, shot, frames, click, drive):
         xyz = np.asarray(app.view._instancer.GetPositionsAttr().Get()[i], dtype=float)
         np.testing.assert_allclose(xyz, app.demo.pose(i)[:3, 3], rtol=0., atol=1.1e-5)
 
-    click(select(13626))
+    step = select(13626)
+    frames(30)
+    click(step)
     expect("installed tool has services", (app.mode, len(app.demo.members())), ("Layout", 12))
     click(app.return_list)
     expect("selection alone never commits", (app.demo.revision, len(app.rows)), (0, 12))
@@ -216,7 +232,6 @@ def repair_checks(app, expect, shows, shot, frames, click, drive):
             click(app.restore_button)
         else:
             expect("edit selected side", (app.mode, app.demo.members()), ("Layout", (body,)))
-            expect("editable suggestion", app.try_example.visible, True)
             if body == 13833:
                 frames(15)
                 start = app.inputs.gizmo.handle_position("Y")
@@ -226,7 +241,9 @@ def repair_checks(app, expect, shows, shot, frames, click, drive):
                 expect("small cart drag still blocked", (120 < delta < 180, app.reply.status,
                         app.commit_button.enabled), (True, "BLOCKED", False))
                 print(f"[app] cart drag {delta:.3f} mm BLOCKED", flush=True)
-            click(app.try_example)
+            for field, value in zip(app.fields, EXAMPLES[body]):
+                field.model.set_value(str(value))
+            app.inputs.apply()
             expect("fresh preview", (app.commit_button.enabled, app.demo.revision), (True, k))
             if body == 13833:
                 shows("cart resolves two", app.path_label, "12 -> 10")

@@ -4,6 +4,7 @@ Run from the project root with Isaac Sim's own Python:
 
     C:\\isaacsim\\python.bat examples\\interview\\app.py
     C:\\isaacsim\\python.bat examples\\interview\\app.py --scenario injected
+    C:\\isaacsim\\python.bat examples\\interview\\app.py --plant examples\\plants\\workshop.json
     C:\\isaacsim\\python.bat examples\\interview\\app.py --selftest out_dir
 
 Move checks a path and a target. Layout only tests the proposed design endpoint.
@@ -29,7 +30,9 @@ import sys
 import time
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-parser.add_argument(
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--plant", metavar="FILE", help="Open a validated plant JSON file")
+source.add_argument(
     "--scenario",
     default="move",
     choices=("clean", "injected", "move", "instrument", "review"),
@@ -52,6 +55,10 @@ parser.add_argument(
 parser.add_argument("--kit-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 
+if args.plant:
+    args.plant = os.path.abspath(args.plant)
+    if args.selftest and not args.kit_child:
+        parser.error("--selftest uses its own disposable plants. Run it without --plant.")
 if args.selftest and not args.kit_child:
     from check_gui import run_checked
 
@@ -99,6 +106,7 @@ import usd_view  # noqa: E402
 from fabclash import fab  # noqa: E402
 import fabclash as fc  # noqa: E402
 import panel  # noqa: E402
+import catalog  # noqa: E402
 import presentation as present  # noqa: E402
 import inspection  # noqa: E402
 import repairs  # noqa: E402
@@ -108,6 +116,7 @@ from kit_backend import load_backend  # noqa: E402
 
 # What the panel offers per scenario.  Offsets are millimetres from the home pose.
 PANEL = {
+    "external": dict(presets=(), slider=1),
     "clean": dict(presets=(), slider=0),
     "injected": dict(presets=(0, 1000, 4000), slider=4000),
     "move": dict(presets=(50, 180, 190, 210, 215, 1000), slider=1000),
@@ -116,6 +125,7 @@ PANEL = {
 }
 # Named camera positions (eye, target) in metres.  "cut" hides everything above that height.
 VIEWS = {
+    "external": {"Outside": None},
     "clean": {
         "Outside": ((-70, -100, 130), (80, 40, 30), None),
         "Level 4 open": ((40, -50, 85), (85, 40, 24), 27.5),
@@ -151,8 +161,8 @@ def log(*parts):
 class App:
     def __init__(self):
         t0 = time.perf_counter()
-        self.demo = ctl.Demo(args.size, keep_geometry=True)
-        log(f"plant '{args.size}' generated in {time.perf_counter() - t0:.2f} s")
+        self.demo = ctl.Demo(args.size, keep_geometry=True, plant=args.plant)
+        log(f"plant '{args.plant or args.size}' ready in {time.perf_counter() - t0:.2f} s")
         self.stage = omni.usd.get_context().get_stage()
         # A stray click in the 3D view must not select (and outline) the whole plant.
         omni.usd.get_context().set_pickable("/", False)
@@ -183,6 +193,8 @@ class App:
         self._comparison = self._return_camera = self.selected_row = None
         self._drag_from = 0.
         self.mode = ""
+        self._last_edit = "Move"
+        self._last_pages = {}
         self.rows = []
         self._rows_token = None
         self._base_view = None
@@ -197,7 +209,10 @@ class App:
             log(self.backend_error)
         self.inputs = MoveControls(self)
         panel.build(self)
-        self.open(args.scenario)
+        if args.plant:
+            self._mount(False, "Inspect")
+        else:
+            self.open(args.scenario)
         self.inputs.keys.install()
 
     def dock(self):
@@ -229,7 +244,7 @@ class App:
         if name == "injected" and placement:
             self.demo.select_stair_machine()
         # Only an unchanged original instancer can be reused on a scenario reset.
-        same = (not self._column and previous is not None and previous.name == name
+        same = (not sc.external and not self._column and previous is not None and previous.name == name
                 and previous.subject == sc.subject and previous.editor.revision == 0)
         self._mount(same, placement or ("Move" if sc.subject else "Inspect"))
         log(f"scenario '{name}' open in {time.perf_counter() - started:.2f} s")
@@ -255,6 +270,15 @@ class App:
             self.view.set_poses("committed", self.demo.poses())
         else:
             self.view.load(sc)
+        if not reselect:
+            self._last_pages.clear()
+            self._last_edit = "Move"
+            self.tools.reset()
+            self.column_example.collapsed = True
+            if sc.external:
+                self.volumes.model.set_value(True)
+        else:
+            self.tools.finder.collapsed = True
         self.view.show_volumes(self.volumes.model.as_bool)
         omni.usd.get_context().set_pickable("/", False)
         self.reply = self.accepted = None
@@ -263,7 +287,8 @@ class App:
         self.rule_button.enabled = name == "move"
         settings = PANEL[name]
         self.edit_eye = edit_eye
-        self.free_edit = bool(name == "injected" and sc.subject and sc.subject != [inspection.STAIR_PAIR[1]])
+        self.free_edit = bool(sc.subject and (sc.external or reselect and
+                              not (name == "injected" and sc.subject == [inspection.STAIR_PAIR[1]])))
         self.rail_button.visible = not self.free_edit
         if self.free_edit:
             settings = dict(presets=(), slider=1)
@@ -280,15 +305,17 @@ class App:
         self._base_view = next(iter(VIEWS[name]))
         self.look(self._base_view)
         if sc.subject:
-            self.primary_box = self._box(sc.subject[0])
+            self.primary_box = self._box(sc.anchor)
             boxes = [self._box(i) for i in self.demo.members()]
             lo, hi = np.min([lo for lo, _ in boxes], axis=0), np.max([hi for _, hi in boxes], axis=0)
             self._subject_box = lo, hi
             self.overlay.rail((lo + hi) * .5, sc.axis, self.slider.max / ctl.MM,
                               self._rail_dragged, on_release=self._settle)
             self.overlay.handle(0., "drag me")
-        self.id_a.model.set_value(11496 if name == "injected" else 0)
-        self.id_b.model.set_value(13692 if name == "injected" else 1)
+        if not reselect:
+            self.id_a.model.set_value(0)
+            self.id_b.model.set_value(1 if len(sc.model) > 1 else 0)
+        self.measure_draft()
         self._mode(mode)
         self._clear_results()
         self._show(None)
@@ -302,11 +329,13 @@ class App:
     def _mode(self, name):
         sc = self.demo.scenario
         panel.mode(self, name)
-        self.scenario_label.text = f"{sc.name}   /   {len(sc.model):,} objects"
+        self.scenario_label.text = f"{sc.title}   /   {len(sc.model):,} objects"
+        if name == "Pick":
+            self.scenario_label.text += "   /   Choose a movable object"
         if name == "Move":
-            self.scenario_label.text += f", {len(sc.subject)} of them move"
+            self.scenario_label.text += f", {len(self.demo.members())} of them move"
         if name == "Layout":
-            self.scenario_label.text = f"Layout   /   {sc.name}   /   Path not checked. Support area not verified."
+            self.scenario_label.text = f"Layout   /   {sc.title}   /   Path not checked. Support area not verified."
         self.rev_badge.text = f"REV  {self.demo.revision}   "
         self.offset_label.text = f"Home offset (mm)   /   {sc.name}   /   {len(sc.subject)} linked"
         self.alert.text = self.backend_error
@@ -320,6 +349,7 @@ class App:
                 if self.placing:
                     ui.Button("Drag view", clicked_fn=self.drag_view)
         if self.placing:
+            self._last_edit = name
             if self.motion.layout != (name == "Layout"):
                 self.motion.cancel()
                 self.motion = motion.Motion(self.demo, self.inspector.snapshot, layout=name == "Layout")
@@ -330,7 +360,8 @@ class App:
             self.inputs.paint()
         self.picture_label.text = (
             f"FP64 measurements. Static display rounding up to {self.view.display_error_mm * 1000:.1f} um. "
-            "Synthetic plant: positive components checked separately." if sc.name != "review"
+            + ("External plant. Rigid groups use their declared roots." if sc.external
+               else "Synthetic plant: positive components checked separately.") if sc.name != "review"
             else "Contact may be allowed. A REVIEW path cannot be committed."
         )
         if name == "Layout" and sc.name == "review":
@@ -349,21 +380,25 @@ class App:
         self.check_plant()
 
     def enter_edit(self):
-        # An open finding takes precedence over the last edited object.
-        if self._detail and self.mode == "Inspect":
-            picks = self.repair_choices()
-            if picks:
-                for side, pick in enumerate(picks):
-                    if pick.kind == "restore" or pick.body in repairs.EXAMPLES:
-                        self.repair_side(side)
-                        return
-                self.alert.text = "Choose an editable side of the selected pair."
-                return
-            if self._comparison:
-                self.alert.text = "Finish or cancel the comparison before editing."
-                return
-        if not self.placing:
-            self.switch_mode("Layout" if self.demo.scenario.name == "injected" else "Move")
+        if self.placing:
+            self.tools.finder.collapsed = False
+            return
+        if self._comparison:
+            self.alert.text = "Finish or cancel the comparison before editing."
+            return
+        if self._detail and not self._column:
+            options = [k for k, c in enumerate(self.repair_choices()) if c.kind != "fixed"]
+            if len(options) == 1:
+                self.repair_side(options[0])
+            elif options:
+                self.alert.text = "Choose Edit A or Edit B below Location."
+            else:
+                self.alert.text = "This pair is fixed. Go Back to find another object."
+            return
+        if not self.demo.scenario.subject:
+            self.switch_mode("Pick")
+        else:
+            self.switch_mode(self._last_edit)
 
     def switch_mode(self, name):
         if name == self.mode:
@@ -371,19 +406,13 @@ class App:
         self._restore_plant()
         self.cancel()
         if name in ("Move", "Layout") and not self.demo.scenario.subject:
-            if name == "Layout" and self.demo.scenario.name == "injected":
-                # Keep the inspected editor and its revision. USD must now draw
-                # the machine separately from the static point instancer.
-                self.demo.select_stair_machine()
-                self._mount(False, name, reselect=True)
-            else:
-                self.open("move", placement=name)
-            return
+            name = "Pick"
+        self.tools.finder.collapsed = name != "Pick"
         self._mode(name)
         if name == "Inspect":
             self.check_plant()
         elif name == "Measure":
-            self.measure_column(25000)
+            self.measure_ids()
 
     def _restore_plant(self):
         self._leave_detail(restore=True)
@@ -430,8 +459,18 @@ class App:
         else:
             self._leave_detail(restore=True)
 
+    def frame_plant(self, ids=None, **kwargs):
+        w, h = self.viewport.resolution
+        return self.view.frame(ids, aspect=(w/h if h and w else 1.),
+                               fov_ratio=self._aperture / self._focal, **kwargs)
+
     def look(self, label):
         self._base_view = label
+        if self.demo.scenario.external:
+            self._leave_detail()
+            self.view.cut_above(None)
+            self._camera(*self.frame_plant())
+            return
         eye, target, cut = VIEWS[self.demo.scenario.name][label]
         self._leave_detail()
         self.view.cut_above(cut)
@@ -445,6 +484,10 @@ class App:
         whole rail fill about three quarters of the width whatever their size.
         """
         sc = self.demo.scenario
+        if self.free_edit:
+            self._leave_detail()
+            self.inputs.select()
+            return
         eye = next(iter(VIEWS[sc.name].values()))[0]
         # The camera looks down from above, so the storeys above the subject must not be drawn.
         cut = min(
@@ -458,9 +501,6 @@ class App:
             self.inputs.handles = False
             self.inputs.coords.lock = None
             self.inputs.sync()
-        if self.free_edit:
-            self.inputs.select()
-            return
         if sc.name == "injected" and sc.subject == [inspection.STAIR_PAIR[1]]:
             # The exterior wall obscures the rail from the usual side camera.
             self.look("Stair clash")
@@ -530,42 +570,52 @@ class App:
             f"Policy rows    /    {'complete' if report['complete'] else 'REVIEW'}"
         )
         panel.scan_report(self, label, report)
-        self._list_rows(report["rows"], snapshot, label)
+        self._list_rows(report["rows"], snapshot, label, remember=not alt and self.demo.scenario.external)
         panel.layout(self)
         self.original_button.enabled = bool(alt)
         log("plant check", scope, len(self.rows), "violations", report["complete"])
 
     def repair_choices(self):
-        if self.mode != "Inspect" or self._comparison or not self._detail:
+        if self._comparison or self._column or not self._detail:
             return ()
-        return repairs.choices(self.demo, self.selected_row)
+        if self.mode == "Measure":
+            r = self.selected_row
+            if r and all(r[k] == v for k, v in self.inspector.snapshot.context().items()):
+                return tuple(repairs.choice(self.demo, r[k]) for k in ("a", "b"))
+        if self.mode == "Inspect":
+            return repairs.choices(self.demo, self.selected_row)
+        return ()
 
     def repair_side(self, side):
-        """Revalidate the selection on click. Only the committed editor owns placements."""
+        """Dispatch by live permission, never by a suggested displacement."""
         picks = self.repair_choices()
         if not picks or picks[side].kind == "fixed":
             return
         pick, row = picks[side], self.selected_row
         if pick.kind == "restore":
-            self.preview_restore(pick.body)
+            if self.mode == "Inspect":
+                self.preview_restore(pick.body)
+            else:
+                self.alert.text = "Restore a pipe run from the committed Inspect list."
             return
         eye = self._outside_pair(row, side)
+        self.edit_body(pick.body, layout=True, row=row if self.mode == "Inspect" else None, eye=eye)
+
+    def edit_body(self, body, *, layout=False, row=None, eye=None):
+        if self.inputs.busy or self.inputs.dirty:
+            self.alert.text = "Finish or cancel the current draft first."
+            return
+        pick = repairs.choice(self.demo, body)
+        if pick.kind != "move":
+            self.alert.text = pick.note
+            return
         self._restore_plant()
         self.cancel()
-        self.demo.select_conflict(row, pick.body)
-        self._mount(False, "Layout", reselect=True, edit_eye=eye)
-
-    def try_placement(self):
-        xyz = repairs.example(self.demo)
-        if self.mode != "Layout" or xyz is None or self.inputs.busy or self._detail:
-            return
-        if self.inputs.dirty:
-            self.alert.text = "Apply or discard the draft first."
-            return
-        self.inputs.coords.set_mm(xyz)
-        self.preview_target()
-        self._settle()
-        self.inputs.focus()
+        if row is None:
+            self.demo.select_object(body)
+        else:
+            self.demo.select_conflict(row, body)
+        self._mount(False, "Layout" if layout else "Move", reselect=True, edit_eye=eye)
 
     def preview_restore(self, body):
         """Show the corrected contact pair, keeping all member poses read-only."""
@@ -678,7 +728,7 @@ class App:
         )
         return c
 
-    def _list_rows(self, rows, snapshot=None, label=""):
+    def _list_rows(self, rows, snapshot=None, label="", *, remember=False):
         """The callbacks capture a list generation and pair identity, never a row number alone."""
         self.rows = rows
         self._rows_snapshot = snapshot
@@ -686,20 +736,53 @@ class App:
         self.filters.visible = snapshot is not None and len(rows) > 1
         # An empty zero-height auto-sized stack can consume the scroll pane in Kit.
         self.list_box.visible = bool(rows) and not self._detail and not self.inputs.dirty
+        self._remember_page = remember
+        category, search, number = self._last_pages.get(self._scope, ("All", "", 1)) if remember else ("All", "", 1)
+        if len(rows) <= 1:
+            category, search, number = "All", "", 1
+        self.result_query.model.set_value(search)
+        self.result_search.visible = snapshot is not None and len(rows) > 1
+        self._category = category
+        self.go_page(number)
+        if rows and not self.visible_buttons:
+            self.reset_filter()
+
+    def reset_filter(self):
+        self.result_query.model.set_value("")
         self.filter_rows("All")
 
+    def find_results(self):
+        self.filter_rows(self._category)
+
     def filter_rows(self, category):
+        self._category = category
+        self.go_page(1)
+
+    def go_page(self, number):
+        category = self._category
         rows, snapshot = self.rows, self._rows_snapshot
         indices = present.visible_rows(rows, category)
+        indices = catalog.matching_rows(rows, indices, self.demo.scenario.model, self.result_query.model.as_string)
+        result = catalog.page(indices, number)
+        self.page_no = result.number
+        if self._remember_page:
+            self._last_pages[self._scope] = (category, self.result_query.model.as_string, self.page_no)
+        self.page_field.model.set_value(self.page_no)
+        self.pager.visible = result.pages > 1
+        self.prev_page.enabled = self.page_no > 1
+        self.next_page.enabled = self.page_no < result.pages
         if self.selected_row and not any(present.row_key(rows[i]) == present.row_key(self.selected_row)
                                          for i in indices):
             self._leave_detail(restore=True)
         self.rows_title.text = (f"{self._list_label}   /   {category}   /   {len(indices)} of {len(rows)} pairs"
                                 if self._list_label else "")
+        if result.pages > 1:
+            self.rows_title.text += f"    /    Page {result.number} of {result.pages}"
+        self.visible_buttons = {}
         for key, widget in self.filter_buttons.items():
             panel.highlight(widget, key == category)
         self.rows_frame.visible = bool(indices)
-        self.rows_frame.height = ui.Pixel(min(220, 46 * len(indices)))
+        self.rows_frame.height = ui.Pixel(min(220, 46 * len(result.items)))
         token = self._rows_token = object()
         self.rows_frame.clear()
         if not indices:
@@ -707,13 +790,14 @@ class App:
         self.rows_frame.scroll_y = 0
         with self.rows_frame:
             with ui.VStack(spacing=3, height=0):
-                for k in indices:
+                for k in result.items:
                     r = rows[k]
                     button = ui.Button(
                         present.row_text(r), height=40, enabled=snapshot is not None,
                         clicked_fn=lambda i=k, key=present.row_key(r): self.show_row(i, token, key),
                         style={"Button.Label": {"alignment": ui.Alignment.LEFT, "font_size": 13}},
                     )
+                    self.visible_buttons[k] = button
                     button.tooltip = present.row_text(r)
                     button.set_mouse_double_clicked_fn(
                         lambda _x, _y, b, _m, i=k, key=present.row_key(r):
@@ -829,6 +913,9 @@ class App:
         r = self.selected_row
         if not r:
             return
+        if self.demo.scenario.external and not close:
+            self._camera(*self.frame_plant(poses=self._poses))
+            return
         camera = present.camera_for(r, close=close, region=self._region)
         if camera is None:
             return
@@ -843,6 +930,26 @@ class App:
                 aim = (.5 * (lo + hi) + camera[1]) * .5
                 camera = (aim + direction * max(hi - lo) * 1.45, aim)
         self._camera(*camera)
+
+    def frame_edit(self):
+        """After a typed displacement, keep both source and target on screen."""
+        if not self.demo.scenario.external or not self.placing or self.frame is None:
+            return
+        delta = np.asarray(self.inputs.coords.mm) / ctl.MM
+        old = np.asarray(self.demo.committed_xyz_mm()) / ctl.MM
+        lo, hi = self.primary_box
+        center = (lo + hi + delta + old) * .5
+        diameter = max(hi - lo)
+        radius = np.linalg.norm(np.abs(delta-old) + hi-lo) * .5 + diameter * .5
+        w, h = self.viewport.resolution
+        tangent = .5 * self._aperture / self._focal / max(1., w / max(1,h))
+        side = np.cross(delta-old, [0., 0., 1.])
+        ray = np.array([1., -2., 1.])
+        if np.linalg.norm(side) > 1e-6:
+            ray = side / np.linalg.norm(side) + [0., 0., .55]
+        distance = max(.2, radius * np.hypot(1., tangent) / tangent)
+        self.view.cut_above(hi[2] + max(delta[2],old[2]) + .2 * diameter)
+        self._camera(center + ray * distance / np.linalg.norm(ray), center)
 
     def isolate(self):
         self._isolate = not self._isolate
@@ -882,17 +989,37 @@ class App:
         self.picture_label.text = "FP64 gap, in metres. The drawing cannot resolve a micrometre."
         self._inspect(sn, row)
 
+    def measure_draft(self, _model=None):
+        if not self.demo.scenario:
+            return
+        model = self.demo.scenario.model
+        a, b = self.id_a.model.as_int, self.id_b.model.as_int
+
+        def label(i):
+            return f"#{i} {model.tag[i]}" if 0 <= i < len(model) else f"#{i} unknown"
+
+        self.measure_names.text = f"A  {label(a)}    /    B  {label(b)}"
+        if self.mode == "Measure" and self._detail and not self._column and self.selected_row:
+            if (a, b) != (self.selected_row["a"], self.selected_row["b"]):
+                self._leave_detail(restore=True)
+                self.alert.text = "Pair changed. Press Measure IDs to recheck."
+
     def measure_ids(self):
+        self.tools.finder.collapsed = True
         a, b = self.id_a.model.as_int, self.id_b.model.as_int
         self._restore_plant()
         self._mode("Measure")
         for widget in self.column_buttons.values():
             panel.highlight(widget, False)
         self._clear_results()
+        if len(self.demo.scenario.model) < 2:
+            self.alert.text = "Measuring a pair requires at least two objects."
+            return
         try:
             sn = self.inspector.snapshot
-            row = fc.measure_interference(sn, a, b)
-        except (RuntimeError, ValueError, TypeError) as exc:
+            self.measure_draft()
+            row = self.inspector.measure_pair(a, b)
+        except (RuntimeError, ValueError, TypeError, IndexError) as exc:
             self.alert.text = f"Invalid committed pair    /    {exc}"
             return
         self._inspect(sn, row)
@@ -1265,7 +1392,14 @@ class App:
         from omni.kit.ui_test.input import MouseEventType, emulate_mouse
 
         def click(widget):
-            frames(4)
+            # New evidence, finder and paging controls can resize the scrolling
+            # stack on successive Kit ticks. Wait for its screen rect to settle.
+            frames(10)
+            for _ in range(12):
+                rect = (widget.screen_position_x, widget.screen_position_y, widget.computed_width, widget.computed_height)
+                frames(2)
+                if rect == (widget.screen_position_x, widget.screen_position_y, widget.computed_width, widget.computed_height):
+                    break
             point = ui_test.Vec2(widget.screen_position_x + widget.computed_width / 2,
                                  widget.screen_position_y + widget.computed_height / 2)
             drive(emulate_mouse(MouseEventType.MOVE, point))
@@ -1276,6 +1410,9 @@ class App:
             frames(5)
 
         frames(60)
+        from kit_plants import plant_checks
+        plant_checks(self, out, expect, shows, shot, frames, click, drive)
+        self.volumes.model.set_value(False)
         from kit_checks import repair_checks
         repair_checks(self, expect, shows, shot, frames, click, drive)
         from kit_move_checks import move_checks
@@ -1744,6 +1881,8 @@ def create_app():
     widget.resolution_uses_dpi = True
     app.viewport.resolution_scale = args.render_scale
     widget.fill_frame = True
+    if app.demo.scenario.external:
+        app.look("Outside")
     log("fit viewport", app.viewport.resolution, "render scale", args.render_scale)
     return app
 

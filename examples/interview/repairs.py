@@ -1,8 +1,7 @@
-"""Edit choices for a committed conflict. No GUI imports or collision verdicts here.
+"""Resolve edit permissions using the current scene, independent of findings.
 
-The injected plant and its as-designed reference share IDs, meshes and groups.
-Only that data source supplies restoration geometry. Example offsets are inputs,
-never precomputed verdicts, minimum displacements or proof of installation.
+The scene loader declares movable roots and linked roots. The synthetic fixture
+also supplies reference poses for restoring a whole service run.
 """
 from __future__ import annotations
 
@@ -11,20 +10,6 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from fabclash import fab
-
-
-# Editable starting points for the L demo, in mm from the injected placement.
-# These are intentionally separate from access rules and from the live trial.
-EXAMPLES = {
-    13692: (4000, 0, 0),          # machine by the stairs
-    13833: (0, 1600, 0),          # one cart affects both a tool and its workspace
-    13620: (200, 0, 0),           # restore the service gap
-    12579: (5000, 0, 0),          # pump below a precision tool
-    13625: (200, 0, 0),           # crate touching a tool
-    25483: (-15000, 1650, 0),     # stage a duplicate, never delete it
-    25484: (0, 1600, 0),          # escape route
-    25485: (0, 1600, -1000),      # also lower the suspended box
-}
 
 
 def pipe_designs(model, source):
@@ -55,44 +40,57 @@ class Choice:
     note: str = ""
 
 
-def _choice(demo, i):
+def demo_links(model, base, editor, selected):
+    """Adapt the synthetic asset catalogue to the same root map as imports."""
+    links = {i: (i,) for i, role in enumerate(model.cls)
+             if role in (fab.UTILITY, fab.MISC, fab.MOVER) and editor.owner(i) == i
+             and len(editor.assembly_members(i)) == 1}
+    for lot in model.lots:
+        for tool in lot.get("tools", ()):
+            body = tool["id"]
+            roots = (body, tool["access"], *tool["hookups"])
+            if all(editor.owner(i) == i for i in roots):
+                # In the simulated installation an isolated displacement leaves
+                # service connections at their reference placement.
+                links[body] = (body,) if not np.array_equal(model.xf[body], base.xf[body]) else roots
+    if selected:
+        links.setdefault(selected[0], tuple(selected))
+    # The generator may add a loose tool without a service lot.
+    for i in range(len(base), len(model)):
+        if model.cls[i] in (fab.TOOL, fab.PRECISION) and editor.owner(i) == i:
+            links.setdefault(i, (i,))
+    return links
+
+
+def choice(demo, i):
+    """Selection is by membership, never by a particular offending ID."""
     sc = demo.scenario
-    m, editor = sc.model, sc.editor
-    role, root = m.cls[i], editor.owner(i)
-    if role == fab.PIPE:
-        try:
-            design = editor.assembly_design(root)
-        except ValueError:
-            return Choice(i, "fixed", note="Pipe connection has no reference design.")
-        if not np.array_equal(design[i], editor.transform(i)):
+    if isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) or not 0 <= i < len(sc.model):
+        raise ValueError("Unknown object ID.")
+    i = int(i)
+    root = sc.editor.owner(i)
+    roots = sc.links.get(root)
+    if roots:
+        count = sum(len(sc.editor.assembly_members(j)) for j in roots)
+        note = f"Root #{root}, {count} linked parts." if count > 1 else ""
+        if not sc.external and sc.model.tag[i] == "duplicate":
+            note = "Staging only. Verify duplicate ID."
+        return Choice(i, "move", roots, note)
+    if root in sc.restorable:
+        design = sc.editor.assembly_design(root)
+        if not np.array_equal(design[i], sc.editor.transform(i)):
             return Choice(i, "restore", (root,), f"Restore the {len(design)}-part pipe run from its design.")
-        return Choice(i, "fixed", note="Already at design position.")
-    if role == fab.ACCESS:
-        return Choice(i, "fixed", note="Protected area.")
-    if role not in (fab.TOOL, fab.PRECISION, fab.MISC, fab.UTILITY, fab.MOVER):
-        return Choice(i, "fixed", note="Fixed structure.")
-    if i != root or len(editor.assembly_members(root)) != 1:
-        return Choice(i, "fixed", note="Attached to a fixed assembly.")
-    # The fixture misplaced two machines alone. Their services remained at
-    # the installation site. Moving a normally installed tool carries them.
-    if role in (fab.TOOL, fab.PRECISION) and i < len(demo._base):
-        if not np.array_equal(m.xf[i], demo._base.xf[i]):
-            return Choice(i, "move", (i,), "Services stay at the design site.")
-        for lot in m.lots:
-            for tool in lot.get("tools", ()):
-                if tool["id"] == i:
-                    roots = (i, tool["access"], *tool["hookups"])
-                    if all(editor.owner(j) == j for j in roots):
-                        return Choice(i, "move", roots, f"{len(roots)} linked parts.")
-        return Choice(i, "fixed", note="Service links unknown.")
-    note = "Staging only. Verify duplicate ID." if m.tag[i] == "duplicate" else ""
-    return Choice(i, "move", (i,), note)
+    if sc.external:
+        return Choice(i, "fixed", note="Fixed by plant data.")
+    reason = {fab.ACCESS: "Protected area.", fab.PIPE: "Fixed connection.",
+              fab.STRUCT: "Fixed structure."}.get(sc.model.cls[i], "Fixed by plant data.")
+    return Choice(i, "fixed", note=reason)
 
 
 def choices(demo, row):
     """Never use a trial, a stale list, or an arbitrary ID to pick a subject."""
     sc = demo.scenario
-    if (not row or sc.name != "injected" or row.get("scene_id") != sc.name
+    if (not row or row.get("scene_id") != sc.name
             or row.get("scope") not in ("all", "equipment_structure")
             or row.get("pose_kind") != "committed" or row.get("epoch") != sc.editor.epoch
             or row.get("revision") != demo.revision):
@@ -101,7 +99,7 @@ def choices(demo, row):
     current = sc.editor.clashes()
     if pair not in zip(current["a"], current["b"]):
         return ()
-    return tuple(_choice(demo, i) for i in pair)
+    return tuple(choice(demo, i) for i in pair)
 
 
 def for_body(demo, row, body, kind):
@@ -111,17 +109,6 @@ def for_body(demo, row, body, kind):
         if choice.body == body and choice.kind == kind:
             return choice
     raise ValueError("Selection expired or fixed. Run Inspect again.")
-
-
-def example(demo):
-    sc = demo.scenario
-    if sc.name == "injected" and len(sc.subject) == 1:
-        i = sc.subject[0]
-        if i in EXAMPLES:
-            # A new selection may start from a previously committed location.
-            origin = (sc.model.xf[i][:3, 3] - sc.home[i][:3, 3]) * 1000
-            return tuple(round(float(x), 3) for x in origin + EXAMPLES[i])
-    return None
 
 
 def pipe_preview(demo, snapshot, row, body):

@@ -26,6 +26,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from numbers import Real
+from pathlib import Path
 
 import numpy as np
 
@@ -176,6 +177,16 @@ class Scenario:
         None  # protected copy for whole-plant checks and what-ifs
     )
     supports: tuple = ()  # named (upper, lower) support constraints, if any
+    links: dict = field(default_factory=dict)  # permitted root -> roots to move together
+    restorable: frozenset = frozenset()
+    source: Path | None = None
+    title: str = ""
+    plant: object | None = None
+    anchor: int | None = None  # selected part for the gizmo and World fields
+
+    @property
+    def external(self):
+        return self.source is not None
 
 
 def _clean(base):
@@ -247,17 +258,38 @@ _BUILDERS = {
 class Demo:
     """One open scenario at a time.  Single-threaded: a front end calls it from its UI thread."""
 
-    def __init__(self, size: str = "L", keep_geometry: bool = False):
-        if size != "L":
-            raise ValueError("The interview cameras and object IDs require plant L.")
+    def __init__(self, size: str = "L", keep_geometry: bool = False, *, plant=None):
         self.size = size
-        self._base = fab.make_fab(**fab.SIZES[size], keep_geometry=keep_geometry)
+        self.keep_geometry = keep_geometry
+        self._base = None
         self._epoch = 0
         self.scenario: Scenario | None = None
+        if plant is not None:
+            self.open_plant(plant)
+        else:
+            self._example_base()
 
-    # -- scenarios
+    def _example_base(self):
+        if self.size != "L":
+            raise ValueError("The interview cameras and object IDs require plant L.")
+        if self._base is None:
+            self._base = fab.make_fab(**fab.SIZES[self.size], keep_geometry=self.keep_geometry)
+
+    def open_plant(self, path):
+        """Parse and validate a replacement before changing the live session."""
+        from fabclash.plant_io import load_plant
+        path = Path(path).resolve()
+        plant = load_plant(path)
+        sc = Scenario("external", plant.model, [], np.array([1., 0., 0.]),
+                      editor=plant.editor, source=path, title=plant.name, plant=plant,
+                      links={root: (root,) for root in plant.movable})
+        return self._activate(sc)
+
     def open(self, name: str) -> Scenario:
         """Build the scenario from scratch.  This is also the reset: nothing carries over."""
+        if name == "external" and self.scenario and self.scenario.external:
+            return self.open_plant(self.scenario.source)
+        self._example_base()
         sc = _BUILDERS[name](self._base)
         scene = sc.model.build()
         # The synthetic assets are assembled from overlapping closed parts, which the
@@ -265,12 +297,19 @@ class Demo:
         designs = repairs.pipe_designs(sc.model, self._base) if name == "injected" else None
         sc.editor = fc.Editor(scene, supports=sc.supports, strict_assets=(name == "review"),
                               assembly_designs=designs)
+        sc.links = repairs.demo_links(sc.model, self._base, sc.editor, sc.subject)
+        sc.restorable = frozenset(designs or ())
+        sc.title = name
+        return self._activate(sc)
+
+    def _activate(self, sc):
         sc.reference = sc.editor.snapshot()
         sc.reference.check_all()
         for i in sc.subject:
             if sc.editor.owner(i) != i:
                 raise ValueError(f"object {i} is not the root of its assembly")
             sc.home[i] = sc.editor.transform(i).copy()
+        sc.anchor = sc.subject[0] if sc.subject else None
         self._epoch += 1
         self.scenario = sc
         return sc
@@ -288,13 +327,24 @@ class Demo:
     def select_conflict(self, row, body):
         """Select a live, movable side of a committed plant finding for Layout."""
         pick = repairs.for_body(self, row, body, "move")
-        self._select(pick.roots)
+        self._select(pick.roots, anchor=pick.body)
 
-    def _select(self, roots):
+    def select_object(self, body):
+        """A committed live object may be selected even with no policy violation."""
+        pick = repairs.choice(self, body)
+        if pick.kind != "move":
+            raise ValueError(pick.note or "This object cannot be translated.")
+        self._select(pick.roots, anchor=pick.body)
+
+    def _select(self, roots, *, anchor=None):
         sc = self.scenario
-        if not roots or any(sc.editor.owner(i) != i for i in roots):
+        if not roots or sc.links.get(roots[0]) != tuple(roots) or any(sc.editor.owner(i) != i for i in roots):
             raise ValueError("expected assembly roots")
-        sc.home = {i: sc.editor.transform(i).copy() for i in roots}
+        anchor = roots[0] if anchor is None else anchor
+        if sc.editor.owner(anchor) not in roots:
+            raise ValueError("selection anchor is outside the assembly")
+        sc.anchor = anchor
+        sc.home = {i: sc.editor.transform(i).copy() for i in (*roots, anchor)}
         sc.subject = list(roots)
         self._epoch += 1  # invalidate even an old preview at this same revision
 
@@ -322,9 +372,9 @@ class Demo:
         return tuple(i for root in sc.subject for i in sc.editor.assembly_members(root))
 
     def home_xyz_mm(self) -> XYZ:
-        """World position of the primary root when selected."""
+        """World position of the selected part at the start of this edit."""
         sc = self.scenario
-        return xyz_mm(sc.home[sc.subject[0]][:3, 3] * MM) if sc.subject else (0., 0., 0.)
+        return xyz_mm(sc.home[sc.anchor][:3, 3] * MM) if sc.subject else (0., 0., 0.)
 
     def committed_xyz_mm(self) -> XYZ:
         """World-axis displacement of the primary root, measured from home."""

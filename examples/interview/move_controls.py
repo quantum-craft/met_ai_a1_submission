@@ -110,6 +110,7 @@ class MoveControls:
         self._blur()
         self.app.preview_target()
         self.app._settle()
+        self.app.frame_edit()
 
     def set_step(self, um):
         self.coords.step_um = um
@@ -179,7 +180,7 @@ class MoveControls:
         sc = a.demo.scenario
         drag = f"   /   {self.axis} drag" if self.axis else ""
         label = "Rail presets" if a.preset_buttons.visible else "XYZ offset"
-        a.offset_label.text = f"#{sc.subject[0]}    {len(a.demo.members())} linked    /    {label} (mm){drag}"
+        a.offset_label.text = f"#{sc.anchor}    {len(a.demo.members())} linked    /    {label} (mm){drag}"
 
     def select(self):
         a = self.app
@@ -210,7 +211,11 @@ class MoveControls:
             center, _, _, length = self.geometry()
             a.view.cut_above(a.primary_box[1][2] + 1. + self.coords.mm[2] / 1000)
             eye = a.edit_eye if a.edit_eye is not None else np.array([1.2, -1.8, 1.35])
-            a._camera(center + eye * length * (1.45 if a.free_edit else 1.), center)
+            if a.demo.scenario.external:
+                a._camera(*a.frame_plant(a.demo.scenario.anchor, poses=a.demo.targets_xyz(self.coords.mm),
+                                          direction=eye, avoid_blockers=True))
+            else:
+                a._camera(center + eye * length * (1.45 if a.free_edit else 1.), center)
 
     def begin(self, axis):
         if (self.dirty or self.keys.held or self.app._editing or self.app.overlay.dragging
@@ -373,7 +378,7 @@ class Keyboard:
             return True
         if mods & (2 | 4 | 8):  # Leave Ctrl, Alt and Super shortcuts to Kit.
             return True
-        if not a.placing and c.field is not None:
+        if c.field is not None and (not a.placing or all(c.field is not f.model for f in a.fields)):
             return True
         if a.placing and (c.field is not None or c.dirty):
             if key in self.ENTER:

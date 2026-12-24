@@ -27,7 +27,7 @@ def test_guide_checks_definitions_and_anchors(tmp_path):
 
 def test_kit_zero_exit_does_not_override_failed_check(tmp_path):
     log = tmp_path / "run.log"
-    ok = "[app] REPAIR CHECKS OK\n[app] MOVE CHECKS OK\n[app] WORKSPACE CHECKS OK\n[app] LAYOUT CHECKS OK\n[app] SELFTEST STEPS OK\n"
+    ok = "[app] PLANT CHECKS OK\n[app] REPAIR CHECKS OK\n[app] MOVE CHECKS OK\n[app] WORKSPACE CHECKS OK\n[app] LAYOUT CHECKS OK\n[app] SELFTEST STEPS OK\n"
     log.write_text(ok.replace("[app] LAYOUT CHECKS OK\n", ""))
     with pytest.raises(ValueError):
         check_gui.validate(tmp_path, 0)

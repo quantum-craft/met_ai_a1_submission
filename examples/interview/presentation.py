@@ -170,7 +170,8 @@ def evidence_card(r, index=0):
     """
     a = _short_name(r.get("name_a"), "A")
     b = _short_name(r.get("name_b"), "B")
-    card = dict(title=f"#{r['a']} {a}  /  #{r['b']} {b}",
+    title = identity(r) if r.get("scene_id") == "external" else f"#{r['a']} {a}  /  #{r['b']} {b}"
+    card = dict(title=title,
                 status=r.get("verdict", "REVIEW"), metric="Unavailable",
                 metric_label="Measurement", secondary="", location=evidence_points(r, index), note="")
     upper = r.get("volume_upper_m3")

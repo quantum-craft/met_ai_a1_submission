@@ -11,6 +11,18 @@ from inspection import Inspector  # noqa: E402
 from motion import Motion  # noqa: E402
 import repairs  # noqa: E402
 
+# Scripted inputs only. No editor module imports this table.
+EXAMPLES = {
+    13692: (4000, 0, 0),          # machine by the stairs
+    13833: (0, 1600, 0),          # one cart affects both a tool and its workspace
+    13620: (200, 0, 0),           # restore the service gap
+    12579: (5000, 0, 0),          # pump below a precision tool
+    13625: (200, 0, 0),           # crate touching a tool
+    25483: (-15000, 1650, 0),     # stage a duplicate, never delete it
+    25484: (0, 1600, 0),          # escape route
+    25485: (0, 1600, -1000),      # also lower the suspended box
+}
+
 
 @pytest.fixture(scope="module")
 def demo():
@@ -38,7 +50,7 @@ def test_choices_cover_all_findings_and_protect_fixed_sides(demo, inspection):
     for row in rows:
         choices = repairs.choices(demo, row)
         assert tuple(c.body for c in choices) == (row["a"], row["b"])
-        assert any(c.kind == "restore" or c.body in repairs.EXAMPLES for c in choices)
+        assert any(c.kind == "restore" or c.body in EXAMPLES for c in choices)
         for c in choices:
             if c.kind == "fixed":
                 assert c.note and not c.roots
@@ -55,7 +67,7 @@ def test_choices_cover_all_findings_and_protect_fixed_sides(demo, inspection):
                 move.add(c.body)
     assert fixed == {220, 420, 3272, 11496, 13627, 15227, 15231}
     assert restore == {11682, 11698, 11735}
-    assert move == set(repairs.EXAMPLES) | {13616, 13626, 13638, 13677, 13703}
+    assert move == set(EXAMPLES) | {13616, 13626, 13638, 13677, 13703}
     assert not demo.members() and demo.revision == 0
 
 
@@ -87,7 +99,6 @@ def test_switch_subject_revokes_motion_and_carries_only_linked_services(demo, in
     assert old.can_commit(200)
     demo.select_conflict(pair, 13616)
     assert demo.members() == (13616, 13617, 13618, 13619)
-    assert repairs.example(demo) is None
     assert demo.revision == 0 and not demo.is_current(reply)
     with pytest.raises(RuntimeError):
         old.commit(200)
@@ -138,10 +149,9 @@ def test_fix_every_finding_without_losing_unrelated_violations(demo, inspection,
         row = rows[max(affected) if reverse else min(affected)]
         for pair in affected:
             del expected[pair]
-        if body in repairs.EXAMPLES:
+        if body in EXAMPLES:
             demo.select_conflict(row, body)
-            offset = repairs.example(demo)
-            assert offset == repairs.EXAMPLES[body]
+            offset = EXAMPLES[body]
             motion = Motion(demo, inspection.snapshot, layout=True)
             reply, frame = motion.preview_xyz(offset)
             assert reply.status == "CLEAR" and not frame["path_checked"]
