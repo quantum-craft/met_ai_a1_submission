@@ -38,6 +38,7 @@ import omni.ui.scene as sc
 from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
 
 from fabclash import fab, shapes
+from framing import fit_distance, locate_view
 
 # One colour per object class, in the order of fab.CLASS_NAMES.
 CLASS_COLOR = {
@@ -57,6 +58,8 @@ ROLE_COLOR = {
     "pair_b": (1.00, 0.73, 0.06),
     "intersection": (1.00, 0.015, 0.025),
     "alternative": (0.08, 0.80, 0.60),
+    "locator": (0.015, 0.83, 1.00),
+    "corners": (0.68, 1.00, 1.00),
 }
 GHOST_LOOKS = ("clear", "blocked", "review", "stop", "endpoint", "pair_a", "pair_b")
 # Keep-out volumes (work areas, escape routes) are rules, not things: hidden unless asked for.
@@ -92,9 +95,11 @@ class PlantView:
         self._selected_roots = set()
         self._volume_ids = set()
         self._pair = set()  # the same, for the highlighted pair
+        self._locator = None  # focused id and the visibility settings to restore
         self._alternative = {}  # id -> low z at its alternative pose
         self._only = False  # intersection without context
         self._cut = None  # hide everything whose lowest point is at or above this height
+        self._editing_subject = False
         self._volumes = False
         self._hidden = set()  # ids the instancer does not draw at the moment
         self._isolated = False  # True: draw the highlighted pair and nothing else
@@ -144,6 +149,7 @@ class PlantView:
                 targets.append(mesh.GetPath())
             proto_index[i] = prototype[key]
         self._rotations = rotation.copy()
+        self._committed = poses  # keep double poses for individually highlighted instances
         self._positions, self._errors, self._box_lo, self._box_hi = _placement_data(m, range(n), poses)
         self._low_z = self._box_lo[:, 2]
         self._instancer.GetPrototypesRel().SetTargets(targets)
@@ -206,6 +212,8 @@ class PlantView:
             extent = np.array([self.model.meshes[self.model.mesh[i]].max_abs for i in ids])
             errors += np.linalg.norm(delta, axis=(1, 2)) * np.sqrt(3.) * extent
         self._positions[ids], self._errors[ids] = pos, errors
+        self._reset_locator()
+        self._committed[ids] = poses
         self._box_lo[ids], self._box_hi[ids] = lo, hi
         self.display_error_mm = float(self._errors.max() + self._vertex_error) * 1000.0
         # USD authors the positions array as one attribute. Only the ids above
@@ -228,6 +236,9 @@ class PlantView:
         elif name == "intersection":
             # Bring out the overlap even inside the surrounding ghost meshes.
             shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.35, 0.005, 0.005))
+        elif name in ("locator", "corners"):
+            intensity = .32 if name == "locator" else 1.
+            shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb) * intensity)
         material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
         return material
 
@@ -280,6 +291,7 @@ class PlantView:
             self.stage.RemovePrim(path)
 
     def _reset_selection(self):
+        self._reset_locator()
         self._remove_group("Inspection")
         self._remove_group("pair")
         self._pair.clear()
@@ -379,6 +391,76 @@ class PlantView:
         self._cut = z
         self._apply_visibility()
 
+    @property
+    def cut_height(self):
+        return self._cut
+
+    def _reset_locator(self):
+        if self._locator is not None:
+            _, self._cut, self._isolated = self._locator
+            self._locator = None
+            self._remove_group("locator")
+
+    def clear_locator(self):
+        """Restore the user's cut and isolation after a temporary search view."""
+        if self._locator is not None:
+            self._reset_locator()
+            self._apply_visibility()
+
+    def body_center(self, i):
+        return tuple(.5 * (self._box_lo[i] + self._box_hi[i]))
+
+    def editing_subject(self, enabled):
+        if enabled != self._editing_subject:
+            self._editing_subject = enabled
+            self._apply_visibility()
+
+    def _subject_visible(self, i):
+        editing = self._editing_subject and self._locator is None
+        if not self._volumes and i in self._volume_ids and not (editing and i in self._selected_roots):
+            return False
+        return editing or self._cut is None or self._low_z[i] < self._cut
+
+    def visible_body(self, i):
+        if self._locator is not None and i == self._locator[0]:
+            return True
+        return not self._isolated and (i not in self._hidden or i in self._subject and self._subject_visible(i))
+
+    def locate(self, i, *, aspect, fov_ratio):
+        """Emphasize one committed object without changing the editor or a measurement."""
+        if not 0 <= i < len(self.model):
+            raise ValueError("Unknown object")
+        self._reset_selection()
+        hidden = () if self._volumes else self._volume_ids
+        eye, target, mode, cut = locate_view(
+            self._box_lo, self._box_hi, i, aspect=aspect, fov_ratio=fov_ratio,
+            cut=self._cut, hidden=hidden)
+        self._locator = i, self._cut, self._isolated
+        try:
+            self._cut, self._isolated = cut, mode == "isolated"
+            UsdGeom.Xform.Define(self.stage, "/World/locator")
+            self._single("locator", i, "locator", self._committed[i])
+            self._locator_corners(i, target)
+            self._apply_visibility()
+        except Exception:
+            self.clear_locator()
+            raise
+        return eye, target, mode
+
+    def _locator_corners(self, i, center):
+        """Mark the bounds with short ticks. Keep their cost independent of mesh density."""
+        half = .5 * (self._box_hi[i] - self._box_lo[i])
+        size = max(float(half.max()), .001)
+        half += .045 * size
+        ticks = []
+        for vertex in np.ndindex(2, 2, 2):
+            signs = 2 * np.array(vertex) - 1
+            start = signs * half
+            for step in np.diag(signs * np.minimum(.22 * size, .6 * half)):
+                ticks.append(shapes.cylinder_between(start, start - step, .006 * size, seg=6))
+        mesh, _ = self._triangles("/World/locator/Corners", *shapes.merge(ticks), "corners")
+        mesh.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*map(float, center)))
+
     def frame(self, ids=None, *, poses=None, direction=None, aspect=1., fov_ratio=1.,
               offset=None, avoid_blockers=False):
         """Return a world eye and target for the plant, one body, or a set of IDs.
@@ -408,8 +490,7 @@ class PlantView:
         radius = .5 * np.linalg.norm(hi - lo)
         if avoid_blockers:
             radius = max(radius, float((hi - lo).max()))
-        tangent = .5 * fov_ratio / max(1., aspect)
-        distance = max(.2, 1.12 * radius * np.hypot(1., tangent) / tangent)
+        distance = fit_distance(radius, aspect, fov_ratio)
         if direction is None:
             direction = (1.2, -1.8, 1.35)
         ray = np.array(direction, dtype=float)
@@ -453,6 +534,9 @@ class PlantView:
 
     def _apply_visibility(self) -> None:
         off = self._subject | self._pair | set(self._alternative)
+        located = self._locator[0] if self._locator is not None else None
+        if located is not None:
+            off.add(located)
         if self._cut is not None:
             off.update(np.flatnonzero(self._low_z >= self._cut).tolist())
         if not self._volumes:
@@ -464,14 +548,14 @@ class PlantView:
         # Keep the target/stop root look intact while hiding its children, so
         # restoring context never makes an unrequested ghost visible.
         for (group, i), op in self._ops.items():
-            if group == "pair":
+            if group in ("pair", "locator"):
                 continue
-            hide = (self._isolated or self._only or i in self._pair
-                    or (i in self._volume_ids and not self._volumes and i not in self._selected_roots))
+            hide = self._isolated or self._only or i in self._pair or i == located
             if group == "alternative":
                 hide |= self._cut is not None and self._alternative[i] >= self._cut
+                hide |= i in self._volume_ids and not self._volumes
             else:
-                hide |= i in self._alternative
+                hide |= i in self._alternative or not self._subject_visible(i)
             prim = op.GetAttr().GetPrim()
             UsdGeom.Imageable(prim).CreateVisibilityAttr().Set("invisible" if hide else "inherited")
 
@@ -493,6 +577,8 @@ class Overlay:
         with viewport_window.get_frame("fabclash.overlay"):
             self._view = sc.SceneView()
             with self._view.scene:
+                self._picks = sc.Transform()
+                self._last_picks = ()
                 self._root = sc.Transform()  # the measured gap; rebuilt with every reply
                 self._rail = sc.Transform()  # the rail; built once per scenario
         viewport_window.viewport_api.add_scene_view(self._view)
@@ -606,6 +692,27 @@ class Overlay:
             for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (0, 0)):
                 with sc.Transform(transform=sc.Matrix44.get_translation_matrix(dx, y + dy, 0)):
                     sc.Label(line, color=dark if dx or dy else colour, size=19, alignment=ui.Alignment.CENTER)
+
+    def picks(self, marks):
+        """Indicate the two chosen objects independently of solved evidence."""
+        if tuple(marks) == self._last_picks:
+            return
+        self._picks.clear()
+        self._last_picks = tuple(marks)
+        dark = ui.color(.01, .02, .04)
+        with self._picks:
+            for side, i, name, point in marks:
+                text = f"{side.upper()}  #{i}  {name}"
+                colour = ui.color(.35, .82, 1.) if side == "a" else ui.color(1., .82, .3)
+                with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*map(float, point))):
+                    with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):
+                        # Stagger the labels even for two concentric bodies.
+                        y = -33 if side == "a" else -59
+                        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (0, 0)):
+                            offset = sc.Matrix44.get_translation_matrix(dx, y + dy, 0)
+                            with sc.Transform(transform=offset):
+                                sc.Label(text, color=dark if dx or dy else colour,
+                                         size=15, alignment=ui.Alignment.CENTER)
 
     def marker(self, point, text: str) -> None:
         """Place the dot at the reported point and draw a screen-sized leader."""

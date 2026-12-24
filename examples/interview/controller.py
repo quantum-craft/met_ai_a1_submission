@@ -183,6 +183,7 @@ class Scenario:
     title: str = ""
     plant: object | None = None
     anchor: int | None = None  # selected part for the gizmo and World fields
+    design: fab.FabModel | None = None  # source catalogue shared by copies with stable local indices
 
     @property
     def external(self):
@@ -190,13 +191,13 @@ class Scenario:
 
 
 def _clean(base):
-    return Scenario("clean", base.copy(), [], np.array([1.0, 0.0, 0.0]))
+    return Scenario("clean", base.copy(), [], np.array([1.0, 0.0, 0.0]), design=base)
 
 
 def _injected(base):
     model = base.copy()
     expected, _, _ = fab.inject_violations(model)
-    return Scenario("injected", model, [], np.array([1.0, 0.0, 0.0]), expected=expected)
+    return Scenario("injected", model, [], np.array([1.0, 0.0, 0.0]), expected=expected, design=base)
 
 
 def _move(base):
@@ -318,11 +319,21 @@ class Demo:
         return self.open(self.scenario.name)
 
     def select_stair_machine(self):
-        """Enable translation of the misplaced machine in the current injected plant."""
+        """Legacy name of the explicit layout exercise. Derive the subject from live findings."""
+        from fabclash.reports import EQUIPMENT
         sc = self.scenario
-        if sc.name != "injected" or sc.subject:
-            raise ValueError("select the stair machine once, on the unedited injected plant")
-        self._select((13692,))
+        if sc.subject or sc.design is None:
+            raise ValueError("open the layout example before selecting a subject")
+        roles = sc.model.cls
+        candidates = set()
+        for row in fc.clash_table(sc.editor):
+            pair = row["a"], row["b"]
+            for i, j in (pair, pair[::-1]):
+                if roles[i] in EQUIPMENT and roles[j] == fab.STRUCT and repairs.choice(self, i).kind == "move":
+                    candidates.add(i)
+        if len(candidates) != 1:
+            raise ValueError("the layout exercise requires a unique movable equipment finding")
+        self.select_object(candidates.pop())
 
     def select_conflict(self, row, body):
         """Select a live, movable side of a committed plant finding for Layout."""

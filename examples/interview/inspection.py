@@ -17,8 +17,7 @@ from fabclash.detail import detail_rows
 from fabclash.measure import _id
 
 
-# This particular placement was changed by fab.inject_violations. The generated
-# as-designed model and the injected copy retain common source IDs.
+# Historical example IDs for proposals.py and regression tests only.
 STAIR_PAIR = (11496, 13692)
 
 
@@ -50,17 +49,34 @@ class Inspector:
         """Measure either a violation or a passing pair on this committed revision."""
         return fc.measure_interference(self.snapshot, a, b)
 
-    def compare(self):
-        """Restore the original machine transform on a detached endpoint only."""
-        snap = self.snapshot
-        if self._scenario.name != "injected":
-            raise ValueError("no alternative layout for this scenario")
-        source, current = self._demo._base, self._scenario.model
-        machine = STAIR_PAIR[1]
-        if (source.tag[machine] != current.tag[machine]
-                or source.meshes[source.mesh[machine]] is not current.meshes[current.mesh[machine]]):
-            raise RuntimeError("machine source identity mismatch")
+    def reference_body(self, pair):
+        """A unique single-part movable body with a different design placement."""
+        sc = self._scenario
+        source = sc.design
+        if source is None:
+            return None
+        eligible = []
+        for i in pair:
+            if not 0 <= i < len(source) or sc.links.get(i) != (i,):
+                continue
+            if len(sc.editor.assembly_members(i)) != 1:
+                continue
+            if (source.meshes[source.mesh[i]] is sc.model.meshes[sc.model.mesh[i]]
+                    and not np.array_equal(source.xf[i], sc.editor.transform(i))):
+                eligible.append(i)
+        return eligible[0] if len(eligible) == 1 else None
 
+    def compare(self, pair=None):
+        """Use a declared design pose on a detached endpoint only."""
+        snap = self.snapshot
+        if pair is None:
+            # The standalone demo API can infer the pair only for a unique finding.
+            rows = self.scan("equipment_structure")["rows"]
+            pair = (rows[0]["a"], rows[0]["b"]) if len(rows) == 1 else ()
+        machine = self.reference_body(pair)
+        if machine is None:
+            raise ValueError("no unambiguous alternative layout for this selection")
+        source = self._scenario.design
         trial = fc.LayoutTrial(snap, editor=self._scenario.editor)
         change = trial.update({machine: source.xf[machine].copy()})
         target, _ = trial.settle(change["target_id"], pose_kind="alternative")
@@ -69,7 +85,7 @@ class Inspector:
         before = self.scan("equipment_structure")
         if change["after_count"] != report["reported_count"]:
             raise RuntimeError("layout comparison and policy report disagree")
-        return dict(before_count=change["before_count"], after_count=change["after_count"],
+        return dict(pair=tuple(pair), before_count=change["before_count"], after_count=change["after_count"],
                     before_structure=before["reported_count"], after_structure=structure["reported_count"],
                     poses={i: target._scene.transform(i) for i in change["moved_ids"]},
                     delta=change["delta"], snapshot=target, report=report, structure_report=structure,

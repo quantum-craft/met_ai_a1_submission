@@ -171,7 +171,7 @@ class MoveControls:
 
     def paint(self):
         a = self.app
-        active = a.placing and not a._detail and bool(a.demo.scenario.subject)
+        active = a.placing and not a._detail and a.located_id is None and bool(a.demo.scenario.subject)
         a.overlay.rail_visible(active and not self.handles and not self.dirty)
         if not active:
             self.gizmo.clear()
@@ -209,9 +209,9 @@ class MoveControls:
             a.focus()
         elif a.placing:
             center, _, _, length = self.geometry()
-            a.view.cut_above(a.primary_box[1][2] + 1. + self.coords.mm[2] / 1000)
+            a.set_cut(a.primary_box[1][2] + 1. + self.coords.mm[2] / 1000)
             eye = a.edit_eye if a.edit_eye is not None else np.array([1.2, -1.8, 1.35])
-            if a.demo.scenario.external:
+            if a.free_edit:
                 a._camera(*a.frame_plant(a.demo.scenario.anchor, poses=a.demo.targets_xyz(self.coords.mm),
                                           direction=eye, avoid_blockers=True))
             else:
@@ -391,6 +391,12 @@ class Keyboard:
                     c.discard()
                 return False
             return True
+        if a.located_id is not None:
+            if first and key == "ESCAPE":
+                a.return_from_locator()
+            elif first and key == "F":
+                a.locate_object(a.located_id)
+            return key not in ("ESCAPE", "F")
         if key == "F" and (a.selected_row or a.placing) and not c.busy:
             if first:
                 c.focus()

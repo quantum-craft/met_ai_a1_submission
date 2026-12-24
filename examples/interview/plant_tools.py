@@ -3,8 +3,10 @@ from pathlib import Path
 import omni.ui as ui
 
 import catalog
+import floors
+import presentation as p
 import repairs
-from fabclash.fab import ACCESS, CLASS_NAMES
+from fabclash.fab import CLASS_NAMES
 
 
 def guarded_field(app, widget):
@@ -26,14 +28,16 @@ class PlantTools:
                     self.load = ui.Button("Open plant", clicked_fn=self.open)
                     self.save = ui.Button("Save copy", clicked_fn=self.save_copy)
                 self.message = ui.Label("", height=0, word_wrap=True)
-        self.finder = ui.CollapsableFrame("Find object   /   Edit or set A and B", collapsed=True, height=0)
+        self.finder = ui.CollapsableFrame("Find object", collapsed=True, height=0)
         with self.finder:
             with ui.VStack(height=0, spacing=4):
+                self.hint = ui.Label("", height=0, word_wrap=True, style={"font_size": 13})
                 with ui.HStack(height=24, spacing=4):
+                    self.role_slot = ui.HStack(width=108)
                     self.search = guarded_field(app, ui.StringField())
-                    self.search.tooltip = "Source ID or role, e.g. precision. #42 uses local ID 42."
+                    self.search.tooltip = "Search by name or role within the selected category. #42 matches local ID 42."
                     self.find = ui.Button("Find", width=60, clicked_fn=lambda: self.refresh())
-                    ui.Button("All", width=49, clicked_fn=self.reset_search)
+                    ui.Button("Reset", width=55, clicked_fn=self.reset_search)
                 self.matched = ui.Label("", height=18)
                 self.cards = ui.VStack(height=0, spacing=3)
                 self.pager = ui.HStack(height=24, spacing=4)
@@ -44,6 +48,8 @@ class PlantTools:
                     self.next = ui.Button("Next", clicked_fn=lambda: self.refresh(self.number + 1))
         self.pending = None
         self.number = 1
+        self.buttons = {}
+        self.labels = {}
 
     def reset(self):
         sc = self.app.demo.scenario
@@ -52,7 +58,15 @@ class PlantTools:
         self.save.enabled = sc.external
         self.message.text = "Save copy writes committed poses only." if sc.external else "Open an external JSON plant."
         self.finder.collapsed = self.file.collapsed = True
-        self.reset_search()
+        self.search.model.set_value("")
+        self.roles = sorted(set(sc.model.cls), key=CLASS_NAMES.__getitem__)
+        self.role_slot.clear()
+        with self.role_slot:
+            self.role = ui.ComboBox(0, "All roles", *(CLASS_NAMES[r] for r in self.roles))
+            self.role.tooltip = "Filter by the object roles in this plant."
+        self.role_index = self.role.model.get_item_value_model()
+        self.role_index.add_value_changed_fn(lambda _: self.refresh())
+        self.refresh()
 
     def open(self):
         a = self.app
@@ -93,22 +107,30 @@ class PlantTools:
 
     def reset_search(self):
         self.search.model.set_value("")
-        self.refresh()
+        if self.role_index.as_int:
+            self.role_index.set_value(0)  # Triggers refresh.
+        else:
+            self.refresh()
 
     def refresh(self, number=1):
         a = self.app
         sc = a.demo.scenario
         model = sc.model
         ids = catalog.matching(model, self.search.model.as_string)
+        if self.role_index.as_int:
+            role = self.roles[self.role_index.as_int - 1]
+            ids = [i for i in ids if model.cls[i] == role]
         result = catalog.page(ids, number, catalog.OBJECTS_PER_PAGE)
         self.number = result.number
         self.jump.model.set_value(result.number)
-        self.matched.text = f"{result.count:,} objects   /   Page {result.number} of {result.pages}"
+        self.matched.text = (f"{result.count:,} objects   /   Page {result.number} of {result.pages}"
+                             if result.count else "No matches. Reset clears the role and search.")
         self.pager.visible = result.pages > 1
         self.prev.enabled = result.number > 1
         self.next.enabled = result.number < result.pages
         self.cards.clear()
         self.buttons = {}
+        self.labels = {}
         self.token = object()
         token = self.token
         def action(body, op):
@@ -120,38 +142,60 @@ class PlantTools:
         with self.cards:
             for i in result.items:
                 pick = repairs.choice(a.demo, i)
-                label = f"#{i}  {model.tag[i]}  /  {CLASS_NAMES[model.cls[i]]}"
-                if model.floor[i] >= 0:
-                    label += f"  /  L{model.floor[i]}"
-                ui.Label(label, height=18).tooltip = label
+                level = floors.floor_label(model, model.floor[i])
+                name = f"{model.tag[i]}  /  {CLASS_NAMES[model.cls[i]]}  /  {level}  /  #{i}"
+                self.labels[i] = ui.Label("", height=0, word_wrap=True), name
                 with ui.HStack(height=23, spacing=3):
                     edit = ui.Button("Edit" if pick.kind == "move" else "Fixed",
                                      enabled=pick.kind == "move", clicked_fn=action(i, "edit"))
                     edit.tooltip = pick.note or "Translate this object"
-                    self.buttons[i] = (edit, ui.Button("Set A", clicked_fn=action(i, "a")),
-                                       ui.Button("Set B", clicked_fn=action(i, "b")),
-                                       ui.Button("Focus", clicked_fn=action(i, "focus")))
+                    self.buttons[i] = (edit, ui.Button("Use as A", clicked_fn=action(i, "a")),
+                                       ui.Button("Use as B", clicked_fn=action(i, "b")),
+                                       ui.Button("Locate", clicked_fn=action(i, "locate")))
+        self.update_selection()
+
+    def update_selection(self):
+        """Repaint the existing page without changing its query, row callbacks or scroll."""
+        a = self.app
+        measuring = a.mode == "Measure"
+        inspecting = a.mode == "Inspect"
+        side = a.measure_side
+        if measuring:
+            self.hint.text = "Filter by role or name. Locate only changes the view."
+        elif inspecting:
+            self.hint.text = "Browse by role or name. Use as A or B opens Measure."
+        else:
+            self.hint.text = "Locate an object to view it. Edit selects it for movement."
+        for i, (edit, first, second, locate) in self.buttons.items():
+            edit.visible = not measuring
+            markers = []
+            colour = p.WHITE
+            for key, button, tint, order in (("a", first, p.CYAN, "first"), ("b", second, p.GOLD, "second")):
+                button.visible = inspecting or (measuring and side == key)
+                button.text = f"Choose {order} ({key.upper()})" if measuring else f"Use as {key.upper()}"
+                button.tooltip = f"Use this object as {key.upper()} in Measure."
+                if (measuring or inspecting) and a.measure_picks[key] == i:
+                    markers.append(f"[{key.upper()}]")
+                    colour = tint
+            if a.located_id == i:
+                markers.append("[Viewing]")
+                if colour == p.WHITE:
+                    colour = p.CYAN
+            locate.tooltip = "Show this object in the viewport. Measurement selections stay unchanged."
+            label, name = self.labels[i]
+            label.text = " ".join([*markers, name])
+            label.tooltip = label.text
+            label.style = {"color": colour, "font_size": 13}
 
     def select(self, i, operation):
         a = self.app
         if a.inputs.busy or a.inputs.dirty:
             a.alert.text = "Finish or cancel the current draft first."
             return
-        if operation == "edit":
+        if operation == "edit" and a.mode != "Measure":
             a.edit_body(i)
-        elif operation == "focus":
-            if a._column or a._comparison:
-                a.alert.text = "Return to the committed plant first."
-                return
-            a._leave_detail(restore=True)
-            a.view.cut_above(None)
-            if a.demo.scenario.model.cls[i] == ACCESS:
-                a.volumes.model.set_value(True)
-            a._camera(*a.frame_plant(i, avoid_blockers=True))
-        else:
-            if a.mode != "Measure":
-                a.switch_mode("Measure")
-            a._restore_plant()
-            (a.id_a if operation == "a" else a.id_b).model.set_value(i)
-            a.alert.text = f"{operation.upper()} = #{i}   /   Choose the other body, then Measure IDs."
-            self.finder.collapsed = False
+        elif operation == "locate":
+            a.locate_object(i)
+        elif operation in ("a", "b"):
+            if a.mode == "Inspect" or (a.mode == "Measure" and operation == a.measure_side):
+                a.set_measure_body(i, operation)

@@ -65,12 +65,14 @@ def metric(r):
     return "Unavailable"
 
 
-def row_text(r):
+def row_text(r, model=None):
+    from floors import floor_label
     floor = [r.get("floor_a"), r.get("floor_b")]
-    floors = " / ".join("-" if x is None else str(x) for x in floor)
+    floors = " / ".join(floor_label(model, x) if model is not None else
+                        "-" if x is None else str(x) for x in floor)
     status = r.get("status") or r.get("geometry") or "pending"
     kind = "zone" if r.get("quantity") == "reserved_space" else status
-    return f"{identity(r)}\n{kind.upper()}    {metric(r)}    |    levels {floors}"
+    return f"{identity(r)}\n{kind.upper()}    {metric(r)}    |    {floors}"
 
 
 def detail_text(r, index=0):
@@ -122,7 +124,7 @@ def camera_for(r, *, close=False, region=0):
         lo, hi = np.asarray(item["region_box_m"])
         aim, span = (lo + hi) / 2, np.linalg.norm(hi-lo)
         direction = np.array([-.52, -.76, .46])
-        if r["name_a"] == "slab" or r["name_b"] == "slab":
+        if hi[2] - lo[2] < .25 * span:
             direction = np.array([-.33, -.42, .91])
         back = max(.18, 1.65 * span)
     elif r.get("pa_m") is not None and r.get("pb_m") is not None:

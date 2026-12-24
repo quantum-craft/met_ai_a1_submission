@@ -9,7 +9,7 @@
 | ![搬運途中受阻，終點合格](docs/fig/edit.png) | ![設備與支柱的最近點和實測間隙](docs/fig/measure.png) | ![樓梯與機台的三個交區](docs/fig/inspect.png) |
 | 搬運 1,000 mm，終點 CLEAR，路徑 BLOCKED，禁止提交。 | 要求 25 mm，實測 25.001 mm，餘裕 1 µm，判定 CLEAR。 | 樓梯與機台共重疊 880.659 L，白點標示第一區內點。 |
 
-三張圖取自 Isaac Sim 視窗自測。重現步驟見[展示操作手冊 §4](docs/展示操作手冊.md)。
+三張圖沿用先前版本的 Isaac Sim 視窗自測，現版選取與攝影機操作已更新。重現步驟見[展示操作手冊 §4](docs/展示操作手冊.md)。
 
 ## 換一座工廠驗證
 
@@ -19,7 +19,9 @@
 C:\isaacsim\python.bat examples\interview\app.py --plant examples\plants\workshop.json
 ```
 
-按 `Check whole plant` 找支柱與儀器的 100 L 交集。點選該列後按 `Edit B`，在 X 位移欄輸入 `2000`（mm），按 `Apply preview`、`Commit layout`。按 `2 Measure` 查看同一對間隙 1,900 mm，回 `3 Inspect` 重查 0 筆。沒有違規時也可在 `Find object` 按來源 ID 搜尋、選 `Edit`，或用 `Set A` 和 `Set B` 指定量測對象。
+按 `Check whole plant` 找支柱與儀器的 100 L 交集。點選該列後按 `Edit B`，在 X 位移欄輸入 `2000`（mm），按 `Apply preview`、`Commit layout`。按 `2 Measure` 查看同一對間隙 1,900 mm，回 `3 Inspect` 重查 0 筆。沒有違規時也可在 `Find object` 按角色或名稱搜尋，再按 `Edit`。
+
+**不必先知道物件編號。** 進入 `2 Measure`，若已有配對，可按 `Reset pair` 重新選取。用 `Find object` 的角色選單或文字搜尋找第一件，按 `Locate` 確認位置，再按 `Choose first (A)`。換角色或搜尋第二件，按 `Choose second (B)` → `Measure pair`。需要改選時用 `Change A` 或 `Change B`。樓層選單和手動高度在 `Cameras & visibility`，只影響顯示。
 
 **萬件驗證**　以下命令在本機產生一座 10 層工廠、打亂物件編號並比對 1,000 筆預期違規。啟動視窗後可核對[清單分頁](docs/fig/plant-list.png)和[精密量測](docs/fig/plant-gap.png)。執行細節和限制見[手冊 §4.10](docs/展示操作手冊.md)。
 

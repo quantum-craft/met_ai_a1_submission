@@ -5,6 +5,7 @@ import omni.ui as ui
 
 import presentation as p
 from plant_tools import PlantTools, guarded_field
+from floor_controls import FloorControls
 from coordinates import STEPS_UM
 
 ACTIVE = 0xFF875F18
@@ -78,7 +79,7 @@ def input_tools(app):
     with app.examples:
         with ui.VStack(height=0, spacing=4):
             caption("Opening an example resets the scene.", p.GOLD, 13)
-            for pair in ((("move", "Machine + 15"), ("injected", "Stair #13692")),
+            for pair in ((("move", "Machine + 15"), ("injected", "Example layout")),
                          (("instrument", "Foreign pipe"), ("review", "No proof"))):
                 with strip():
                     for name, title in pair:
@@ -87,7 +88,7 @@ def input_tools(app):
                 app.rule_button = button("Pipe rule 40 mm", app.tighten_rule)
                 app.replay_button = button("Replay commit", app.replay)
             with strip():
-                button("Reset scenario", lambda: app.open_subject(app.demo.scenario.name))
+                button("Reset scenario", app.reset_scenario)
     app.fields = []
     with strip():
         for axis, colour in zip("XYZ", (p.RED, p.GREEN, p.CYAN)):
@@ -118,14 +119,25 @@ def input_tools(app):
 
 
 def measure(app):
-    caption("Committed geometry   /   local # IDs", p.CYAN)
-    with strip(29):
-        ui.Label("A", width=12)
-        app.id_a = guarded_field(app, ui.IntField())
-        ui.Label("B", width=12)
-        app.id_b = guarded_field(app, ui.IntField())
-        app.measure_now = button("Measure IDs", app.measure_ids, width=104)
-    app.measure_names = caption(color=p.MUTED, size=13)
+    app.measure_labels, app.choose = {}, {}
+    for side, tint in (("a", p.CYAN), ("b", p.GOLD)):
+        with ui.HStack(height=0, spacing=5):
+            app.choose[side] = button("", lambda k=side: app.choose_side(k), width=96, height=26)
+            app.measure_labels[side] = caption(color=tint, size=13)
+    with strip(28):
+        app.measure_now = button("Measure pair", app.measure_ids)
+        app.swap_button = button("Swap", app.swap_pair, width=70)
+        button("Reset pair", app.reset_pair, width=92)
+    app.measure_hint = caption(color=p.CYAN, size=13)
+    app.advanced_ids = ui.CollapsableFrame("Advanced / local IDs", collapsed=True, height=0)
+    with app.advanced_ids:
+        with ui.VStack(height=0, spacing=3):
+            caption("Local to this plant. -1 means unselected.", p.MUTED, 13)
+            with strip(29):
+                ui.Label("A", width=12)
+                app.id_a = guarded_field(app, ui.IntField())
+                ui.Label("B", width=12)
+                app.id_b = guarded_field(app, ui.IntField())
     app.column_example = ui.CollapsableFrame("Example only   /   25 mm column", collapsed=True, height=0)
     app.column_buttons = {}
     with app.column_example:
@@ -142,11 +154,13 @@ def measure(app):
 
 
 def detail(app):
-    with strip():
+    app.detail_box = strip()
+    with app.detail_box:
         app.back_button = button("Back", app.back)
         app.focus_button = button("Focus  (F)", app.focus)
         app.isolate_button = button("Context", app.isolate)
-    with card():
+    app.detail_card = ui.VStack(height=0)
+    with app.detail_card, card():
         app.verdict = headline()
         app.objects = caption(size=16)
         ui.Line(height=2, style={"color": IDLE})
@@ -186,8 +200,8 @@ def detail(app):
     app.legend_label = caption(color=p.MUTED, size=13)
     app.compare_bar = strip(29)
     with app.compare_bar:
-        app.compare_button = button("Compare layout", app.compare_layout)
-        app.compare_button.tooltip = "Read-only comparison with the original machine pose"
+        app.compare_button = button("Example comparison", app.compare_layout)
+        app.compare_button.tooltip = "Read-only comparison with the design placement"
 
 
 def build(app):
@@ -214,6 +228,8 @@ def build(app):
                 app.tabs["Measure"] = button("2  Measure", lambda: app.switch_mode("Measure"))
                 app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect"))
             app.scenario_label = caption(color=p.WHITE, size=13)
+            app.view_status = caption(color=p.CYAN, size=13)
+            app.return_view = button("Return view", app.return_from_locator, visible=False, height=25)
             app.alert = caption(color=p.GOLD)
             # The splitter can leave the scrolling child without mouse focus.
             # Keep the rail in the parent so its first drag reaches the slider.
@@ -242,7 +258,6 @@ def build(app):
                     app.pick_samples = strip()
                     with app.pick_samples:
                         button("Example: Machine + 15", lambda: app.open("move", placement="Move"))
-                        button("Stair #13692", lambda: app.open("injected", placement="Layout"))
                     app.tools = PlantTools(app)
                     app.motion_summary = ui.VStack(height=0, spacing=4)
                     with app.motion_summary:
@@ -268,9 +283,7 @@ def build(app):
                     with app.trial_bar:
                         app.original_button = button("Original", app.original)
                         app.restore_button = button("Commit restore", app.commit_restore)
-                    app.detail_box = ui.VStack(height=0, spacing=6)
-                    with app.detail_box:
-                        detail(app)
+                    detail(app)
                     app.list_box = ui.VStack(height=0, spacing=4)
                     with app.list_box:
                         app.rows_title = caption(color=p.CYAN, size=13)
@@ -304,20 +317,28 @@ def build(app):
                     app.cameras = ui.CollapsableFrame("Cameras & visibility", collapsed=True, height=0)
                     with app.cameras:
                         with ui.VStack(height=0, spacing=4):
+                            app.floor_controls = FloorControls(app)
                             app.view_buttons = strip()
                             with ui.HStack(height=22, spacing=6):
                                 app.volumes = ui.CheckBox(width=20)
                                 ui.Label("Show work areas and keep-out volumes", style={"font_size": 13})
-                    app.volumes.model.add_value_changed_fn(lambda m: app.view.show_volumes(m.as_bool))
-                    app.technical = ui.CollapsableFrame("Technical details", collapsed=True, height=0)
-                    with app.technical:
-                        with ui.VStack(height=0, spacing=5):
-                            app.plant_label = caption()
-                            app.numbers_label = caption()
-                            app.pair_label = caption()
-                            app.revision_label = caption(color=p.MUTED, size=13)
-                            app.picture_label = caption(color=p.MUTED, size=13)
+                    def volume_change(m):
+                        app.view.show_volumes(m.as_bool)
+                        app.paint_picks()
+                    app.volumes.model.add_value_changed_fn(volume_change)
                     ui.Spacer(height=8)
+            # Reserve a separate slot. Changes in measured content or visibility
+            # inside the scrolling canvas can never move the footer onto a button.
+            app.technical = ui.CollapsableFrame("Technical details", collapsed=True, height=0)
+            with app.technical:
+                with ui.ScrollingFrame(height=150, horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF):
+                    with ui.VStack(height=0, spacing=5):
+                        app.plant_label = caption()
+                        app.numbers_label = caption()
+                        app.pair_label = caption()
+                        app.revision_label = caption(color=p.MUTED, size=13)
+                        app.picture_label = caption(color=p.MUTED, size=13)
+
 
 def mode(app, name):
     app.mode = name
@@ -351,20 +372,24 @@ def layout(app):
     app.measure_bar.visible = app.mode == "Measure"
     app.tools.file.visible = scan and not detail and not app._comparison
     app.pick_samples.visible = app.mode == "Pick" and not app.demo.scenario.external
-    app.tools.finder.visible = (not detail or app.mode == "Measure") and not app._comparison and not app._column
+    app.tools.finder.visible = not detail and not app._comparison and not app._column
     if app.mode == "Pick":
         app.tools.finder.collapsed = False
-    app.cameras.visible = not detail and app.mode != "Measure"
+    app.cameras.visible = not detail and not app._column
     app.list_box.visible = bool(app.rows) and not detail and app.mode != "Measure" and not app.inputs.dirty
     app.scan_result.visible = scan and not detail
     app.layout_label.visible = app.trial_bar.visible = app._comparison is not None
     restoring = bool(app._comparison and "pipe" in app._comparison)
     app.restore_button.visible = restoring
     app.original_button.text = "Cancel restore" if restoring else "Original"
-    app.detail_box.visible = detail
+    app.detail_box.visible = app.detail_card.visible = app.legend_label.visible = detail
+    if not detail:
+        app.actions.visible = app.compare_bar.visible = app.overlap_bar.visible = False
     app.numbers_label.visible = edit
     app.plant_label.visible = scan
     app.scroll.scroll_y = 0
+    app.window.frame.invalidate_raster()
+    app.refresh_view()
 
 
 def repair_actions(app):

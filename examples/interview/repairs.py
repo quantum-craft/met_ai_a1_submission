@@ -73,8 +73,8 @@ def choice(demo, i):
     if roots:
         count = sum(len(sc.editor.assembly_members(j)) for j in roots)
         note = f"Root #{root}, {count} linked parts." if count > 1 else ""
-        if not sc.external and sc.model.tag[i] == "duplicate":
-            note = "Staging only. Verify duplicate ID."
+        if sc.design is not None and i >= len(sc.design):
+            note = "No reference placement. Verify the new object."
         return Choice(i, "move", roots, note)
     if root in sc.restorable:
         design = sc.editor.assembly_design(root)
