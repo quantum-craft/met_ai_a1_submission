@@ -1,0 +1,19 @@
+{
+  "name": "Supported equipment",
+  "units": "m",
+  "meshes": {
+    "floor": {"box": [10, 10, 0.3]},
+    "post": {"box": [0.5, 0.5, 4]},
+    "instrument": {"box": [1, 1, 2]}
+  },
+  "objects": [
+    {"id": "Deck", "mesh": "floor", "role": "support", "position": [0, 0, -0.15]},
+    {"id": "Pillar", "mesh": "post", "role": "structure", "position": [0.77, 0, 2]},
+    {"id": "Sensor", "mesh": "instrument", "role": "precision", "position": [0, 0, 1], "movable": true}
+  ],
+  "rules": [
+    {"a": "precision", "b": "support", "policy": "allow_contact"},
+    {"a": "structure", "b": "support", "policy": "allow_contact"},
+    {"a": "precision", "b": "structure", "policy": "check", "clearance": 0.025}
+  ]
+}

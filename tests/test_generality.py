@@ -13,7 +13,13 @@ import controller as ctl  # noqa: E402
 from inspection import Inspector  # noqa: E402
 from motion import Motion  # noqa: E402
 import repairs  # noqa: E402
-from verify_generality import generate, verify  # noqa: E402
+from verify_generality import generate, verify, verify_irregular  # noqa: E402
+
+
+@pytest.mark.parametrize("seed", [107, 15231, 83125])
+def test_one_to_many_nonbox_in_rotated_frame(tmp_path, seed):
+    result = verify_irregular(tmp_path / "rotated.json", seed)
+    assert result["findings"] == 3 and result["fixed_pairs"] == 2
 
 
 def test_randomized_instances_from_json(tmp_path):

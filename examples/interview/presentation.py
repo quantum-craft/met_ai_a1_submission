@@ -206,6 +206,15 @@ def evidence_card(r, index=0):
         card["status"] = "REVIEW" if "complete" in r else "PENDING"
         reason = (r.get("reason") or "Awaiting measurement").replace("_", " ")
         card["secondary"] = reason[0].upper() + reason[1:]
+        if (r.get("reason") == "off_surface_witness" and r.get("lower_m") is not None
+                and r.get("upper_m") is not None):
+            # Report an interval, not a nearest point or a measured distance.
+            from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+            lo = Decimal.from_float(r["lower_m"]) * 1000
+            hi = Decimal.from_float(r["upper_m"]) * 1000
+            card.update(metric="Bounds only", metric_label="Surface distance",
+                        note=f"{lo.quantize(Decimal('0.000001'), rounding=ROUND_FLOOR)} to "
+                             f"{hi.quantize(Decimal('0.000001'), rounding=ROUND_CEILING)} mm")
         if _cavity_total(r):
             card.update(metric=volume(r["overlap_m3"]), metric_label="Total overlap",
                         secondary="Individual regions unavailable",

@@ -201,6 +201,57 @@ def verify(path, gaps):
                 remaining_after_batch=final["reported_count"])
 
 
+def verify_irregular(path, seed):
+    """A separate, rigidly transformed scene with an analytical answer."""
+    for directory in (ROOT / "python", ROOT / "examples" / "interview"):
+        if str(directory) not in sys.path:
+            sys.path.insert(0, str(directory))
+    from controller import Demo
+    from inspection import Inspector
+    import repairs
+
+    rng = random.Random(seed)
+    angle = rng.uniform(.12, 1.25)
+    c, s = math.cos(angle), math.sin(angle)
+    ox, oy, oz = (rng.uniform(-150, 150) for _ in range(3))
+    # A right triangular prism in x,y >= 0 and x+y <= 2. Two 20 cm blocks
+    # straddle the legs halfway along their width, the third is 19 mm clear.
+    wedge = dict(vertices=[[x, y, z] for z in (-.5, .5) for x, y in ((0, 0), (2, 0), (0, 2))],
+                 triangles=[[0, 2, 1], [3, 4, 5], [0, 1, 4], [0, 4, 3],
+                            [1, 2, 5], [1, 5, 4], [2, 0, 3], [2, 3, 5]])
+    objects = []
+    for i, (x, y) in enumerate(((0, 0), (.3, 0), (0, .95), (-.119, .4))):
+        pose = [[c, -s, 0, ox+c*x-s*y], [s, c, 0, oy+s*x+c*y],
+                [0, 0, 1, oz], [0, 0, 0, 1]]
+        objects.append(dict(id=f"asset-{rng.getrandbits(64):016x}", mesh="block" if i else "wedge",
+                            transform=pose, role="structure" if i else "precision", movable=i == 2))
+    ids = [o["id"] for o in objects]
+    rng.shuffle(objects)
+    _write(path, dict(name="Rotated cell", units="m", objects=objects,
+                      meshes=dict(wedge=wedge, block={"box": [.2, .2, .5]}),
+                      rules=[dict(a="precision", b="structure", policy="check", clearance=.025)]))
+    demo = Demo(plant=path)
+    inspector = Inspector(demo)
+    for scope in ("all", "equipment_structure"):
+        rows = inspector.scan(scope)["rows"]
+        pairs = {frozenset((r["name_a"], r["name_b"])): r for r in rows}
+        _require(len(rows) == len(pairs) == 3, "one object must have three findings")
+        for i in (1, 2, 3):
+            r = pairs[frozenset((ids[0], ids[i]))]
+            _require(r["complete"] and r["verdict"] == "BLOCKED", "rotated finding")
+            if i == 3:
+                _require(abs(r["surface_gap_m"]-.019) < 1e-9, "rotated 19 mm gap")
+            else:
+                _require(abs(r["overlap_m3"]-.1*.2*.5) < 1e-10, "rotated overlap volume")
+                x, y, z = r["regions"][0]["point_m"]
+                u, v = c*(x-ox)+s*(y-oy), -s*(x-ox)+c*(y-oy)
+                inside = (.2 < u < .4 and 0 < v < .1) if i == 1 else (0 < u < .1 and .85 < v < 1.05)
+                _require(inside and abs(z-oz) < .25, "rotated interior point")
+            actions = sorted(item.kind for item in repairs.choices(demo, r))
+            _require(actions == ["fixed", "move" if i == 2 else "fixed"], "fixed endpoint permissions")
+    return dict(objects=4, findings=3, fixed_pairs=2, yaw_degrees=math.degrees(angle))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -218,7 +269,8 @@ def main():
             print("Generated", path)
             if not args.output:
                 return
-        report = dict(seed=args.seed, **verify(path, gaps))
+        report = dict(seed=args.seed, **verify(path, gaps),
+                      rotated_cell=verify_irregular(Path(tmp) / 'cell.json', args.seed))
         if args.output:
             _write(args.output, report)
         print(json.dumps(report, indent=2))

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import CancelledError
+from fractions import Fraction
 from time import perf_counter
 
 import numpy as np
@@ -96,6 +97,32 @@ def _containment(sn, a, b):
     return ("mutual_components" if ab and ba else "b_contains_a" if ab else "a_contains_b"), result
 
 
+def _boxes_cannot_overlap(scene, a, b):
+    """Refine the outward-rounded box test for a sub-resolution contact only.
+
+    Compare the *input* binary64 box extrema under each rigid transform
+    exactly. Rounding both projected planes to the same world coordinate
+    could otherwise hide a real one-ulp penetration.
+    """
+    def project(i, axis):
+        mesh = scene.mesh(scene.mesh_of(i))
+        row = scene.transform(i)[axis]
+        low = high = Fraction(row[3])
+        for coeff, left, right in zip(row[:3], mesh.lo, mesh.hi):
+            if coeff:
+                x, y = Fraction(coeff) * Fraction(left), Fraction(coeff) * Fraction(right)
+                low += min(x, y)
+                high += max(x, y)
+        return low, high
+
+    for axis in range(3):
+        al, ah = project(a, axis)
+        bl, bh = project(b, axis)
+        if ah <= bl or bh <= al:
+            return True
+    return False
+
+
 def _empty(row):
     """An empty Boolean has to agree with the non-volumetric evidence."""
     if row["status"] in ("hard", "contained") or row["geometry"] in ("hard", "contained"):
@@ -159,7 +186,7 @@ def _detail(sn, a, b, status, *, include_mesh=False, abs_tol_m=1e-9, max_visits=
             q = _reversed(sn._scene, a, b)
             bounds, failure = _interval(q)
             row.update(retries=1, initial_reason=row["reason"])
-            if bounds and bounds[1] - bounds[0] <= abs_tol_m:
+            if not failure and bounds[1] - bounds[0] <= abs_tol_m:
                 row.update(lower_m=bounds[0], upper_m=bounds[1], surface_gap_m=q["witness_m"],
                            ta=q["ta"], tb=q["tb"], pa_m=q["pa"].tolist(), pb_m=q["pb"].tolist(),
                            point_kind="surface_pair", quality="measured", exact=q["exact"],
@@ -180,7 +207,13 @@ def _detail(sn, a, b, status, *, include_mesh=False, abs_tol_m=1e-9, max_visits=
         if hit.get("volume_issue"):
             # A gap-based violation is still quantifiable. Never certify a
             # zero-volume result on a sliver below floating-point resolution.
-            if status == "contact" and not audit and row["surface_gap_m"] is not None:
+            # A standalone measurement can resolve a touch only when a
+            # separating plane independently rules out positive volume.
+            if (not audit and row["surface_gap_m"] is not None
+                    and (status == "contact" or
+                         (status is None and row["geometry"] == "contact"
+                          and hit["volume_issue"] == "subresolution_overlap"
+                          and _boxes_cannot_overlap(sn._scene, a, b)))):
                 _empty(row)
                 if row["complete"]:
                     row.update(quality="bounded_volume", reason="contact_with_volume_bound")
@@ -190,7 +223,7 @@ def _detail(sn, a, b, status, *, include_mesh=False, abs_tol_m=1e-9, max_visits=
             return _review(row, hit["region_issue"])
         if not hit["overlap_m3"]:
             return _empty(row)
-        contained = row["lower_m"] is not None and row["lower_m"] > sn._opts.eps_touch
+        contained = row["surface_gap_m"] is not None and row["lower_m"] > sn._opts.eps_touch
         if contained:
             row["contains"], row["component_ids"] = _containment(sn, a, b)
         # Positive volume is an observation even for an exempt pair. Do not

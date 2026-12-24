@@ -139,6 +139,9 @@ def check_measure(a, update, shot=lambda name: None):
     batch.value.model.set_value("0")
     search()
     assert not batch.job.rows and batch.job.missing == 57
+    assert batch.sources.visible and not batch.switch_list.visible
+    assert set(batch.source_ids) == set(batch.a.ids)
+    assert set(batch.job.unranked.values()) == {"outside_radius"}
     batch.b.index.set_value(3)
     a.tools.search.model.set_value("precision")
     batch.b.add_matches()
@@ -183,3 +186,78 @@ def pointer(frames):
             event(widget, kind, dx, dy)
 
     return click, event, Event
+
+
+def check_unranked(a, update, expected, shot=lambda _: None):
+    """Inspect every missing source ID in a renamed external plant, plus the actual UI."""
+    def frames(n=7):
+        for _ in range(n):
+            update()
+
+    click, _, _ = pointer(frames)
+
+    def press(button):
+        frames()
+        a.scroll.scroll_y += button.screen_position_y - a.scroll.screen_position_y - 70
+        a.window.frame.invalidate_raster()
+        frames()
+        click(button)
+        frames()
+
+    a.switch_mode("Measure")
+    a.reset_pair()
+    a.show_outside()
+    batch = a.batch
+    batch.box.collapsed = False
+    for group, role in ((batch.a, "precision"), (batch.b, "structure")):
+        group.index.set_value(1)
+        group.role.set_value(1 + group.roles.index(role))
+    batch.order.set_value(0)
+    batch.query_mode.set_value(1)
+    batch.value.model.set_value("0.03")
+    batch.start()
+    end = time.monotonic() + 60
+    while batch.iterator is not None:
+        assert time.monotonic() < end
+        batch.step()
+        update()
+    job, token = batch.job, batch._generation
+    assert len(expected) == job.missing == 4000 and set(job.unranked) == expected
+    assert len(job.rows) == 1000 and not expected.intersection(r["a"] for r in job.rows)
+    assert batch.switch_list.visible and not batch.sources.visible
+    batch.page(3)
+    shot("ranked")
+    press(batch.switch_list)
+    assert batch.sources.visible and not batch.results.box.visible
+    assert batch.source_ids == tuple(sorted(expected))
+    page = batch.source_page
+    page.jump.model.set_value(800)
+    press(page.go)
+    assert page.number == 799 and not page.next.enabled
+    i = max(expected)
+    assert f"#{i} " in page.buttons[-1].text
+    assert "within radius" in page.buttons[-1].text
+    shot("unranked")
+    field = batch.source_filter.model
+    field.set_value("no such object")
+    assert not batch.source_ids and page.empty.visible
+    field.set_value(a.demo.scenario.model.tag[i].upper())
+    assert batch.source_ids == (i,) and page.number == 0
+    field.set_value(f"#{i}")
+    assert batch.source_ids == (i,)
+    pose, rev, picks = a.camera_pose(), a.demo.revision, dict(a.measure_picks)
+    press(page.buttons[0])
+    assert a.located_id == i and a.measure_picks == picks and not a._detail
+    assert a.demo.revision == rev and batch.job is job
+    shot("located_source")
+    a.return_from_locator()
+    frames()
+    for actual, original in zip(a.camera_pose(), pose):
+        np.testing.assert_allclose(actual, original, rtol=1e-5, atol=1e-4)
+    press(batch.switch_list)
+    assert not batch.sources.visible and batch.results.number == 3 and batch.results.box.visible
+    batch.value.model.set_value("0.5")
+    batch.locate_source(i, token)
+    assert batch.job is None and not batch.source_ids and a.located_id is None
+    assert not batch.switch_list.visible and not field.as_string
+    print("[measure] 4000 unranked sources, last page, search, locate and invalidation passed", flush=True)

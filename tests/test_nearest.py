@@ -206,3 +206,42 @@ def test_reject_invalid_input_instead_of_clearing_a_query():
     for invalid in (True, -1, 2, .2):
         with pytest.raises((ValueError, TypeError)):
             Nearest(sn, [invalid], [1])
+
+
+@pytest.mark.parametrize("permutation", [(0, 1, 2, 3, 4), (3, 1, 0, 4, 2)])
+def test_sources_without_rank_are_identified_by_snapshot_id_and_reason(permutation):
+    # One receiver. The other four objects are inside, outside, exempt, and
+    # exactly at the radius boundary. No names or contiguous source IDs needed.
+    s = fc.Scene()
+    mid = s.add_mesh(fc.Mesh(*sh.box()))
+    ids = {}
+    for slot in permutation:
+        ids[slot] = s.add_instance(mid, sh.xform(((0., 1.25, 20., -1.25, 2.)[slot], 0., 0.)),
+                                   int(slot != 0), group=5 if slot in (0, 3) else 0)
+    s.set_rule(0, 1, .025)
+    sn = fc.measurement_snapshot(s)
+    sources = [ids[k] for k in (4, 3, 2, 1, 2)]
+    target = [ids[0]]
+    job = run(sn, sources, target, k=None, radius_m=1., order="margin")
+    assert job.status == "REVIEW" and job.missing == 3 and job.done == 4
+    assert job.unranked == {ids[2]: "outside_radius", ids[3]: "no_rule", ids[4]: "review"}
+    assert list(job.unranked) == sorted(job.unranked)
+    assert {r["a"]: r["candidate"] for r in job.rows} == {
+        ids[1]: "ranked", ids[3]: "no_rule", ids[4]: "review"}
+    # Without a rule, a valid distance still ranks in distance mode.
+    distance = run(sn, sources, target, k=None, radius_m=1.)
+    assert distance.unranked == {ids[2]: "outside_radius", ids[4]: "review"}
+    assert run(sn, target, target, radius_m=1.).unranked == {ids[0]: "self_only"}
+    assert run(sn, [ids[3]], target, order="margin").unranked == {ids[3]: "no_rule"}
+    assert run(sn, [], target).unranked == {}
+
+
+def test_unranked_sources_do_not_survive_an_aborted_search():
+    sn = fc.measurement_snapshot(boxes(100., 0., 1.25, -1.25))
+    job = Nearest(sn, [0, 1], [2, 3], k=None, radius_m=1., max_rows=1)
+    while not job.done:
+        next(job)
+    assert job.unranked == {0: "outside_radius"}
+    with pytest.raises(ValueError, match="More than"):
+        list(job)
+    assert job.status == "LIMIT" and not job.unranked and not job.missing

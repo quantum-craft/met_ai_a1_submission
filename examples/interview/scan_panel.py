@@ -4,12 +4,13 @@ from time import perf_counter
 from carb.eventdispatcher import get_eventdispatcher
 import omni.kit.app
 
-from inspect_results import SCOPE_NAMES, status
+from inspect_results import NO_CANDIDATES_LABEL, SCOPE_NAMES, confirmed_count, status
 from scan_jobs import ScanJobs
 import presentation as p
 
 # Kit uses ABGR. The outline means selected scope, independently of the verdict.
-COLORS = {"READY": 0xFF493E36, "STALE": 0xFF493E36, "CHECKING": 0xFF995919,
+COLORS = {"READY": 0xFF493E36, "STALE": 0xFF493E36, "NO_CANDIDATES": 0xFF493E36,
+          "CHECKING": 0xFF995919,
           "CLEAR": 0xFF416D20, "BLOCKED": 0xFF4032A2, "REVIEW": 0xFF116E97}
 SPINNER = ("|", "/", "-", "\\")
 
@@ -65,7 +66,7 @@ class ScanPanel:
             if alt:
                 report = alt["report" if scope == "all" else "structure_report"]
                 state = status(report)
-                line = "Proposal   /   " + state
+                line = "Proposal / " + (NO_CANDIDATES_LABEL if state == "NO_CANDIDATES" else state)
                 selected = scope == self.app._scope
             elif state == "READY":
                 line = "Check whole plant" if scope == "all" else caption
@@ -75,12 +76,14 @@ class ScanPanel:
                 line = "Checking  " + SPINNER[int((perf_counter() - job.started) * 18) % 4]
             elif job is None or job.error:
                 line = "REVIEW   /   Retry"
+            elif state == "NO_CANDIDATES":
+                line = NO_CANDIDATES_LABEL
             elif state == "REVIEW":
                 report = job.report
                 n = report["pending_count"] or len(report["asset_issues"])
                 line = f"REVIEW   /   {n:,} pending"
             else:
-                line = f"{state}   /   {len(job.report['rows']):,}"
+                line = f"{state}   /   {confirmed_count(job.report):,}"
             text = line if state == "READY" else caption + "\n" + line
             style = (state, selected)
             if self._last.get(scope) != style:

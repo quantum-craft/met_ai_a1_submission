@@ -233,6 +233,8 @@ def check_workflow(a, update):
         a.show_row(0)
         a.repair_side(int(a.selected_row["b"] == moving))
         assert a.free_edit and a.demo.scenario.anchor == moving
+        from kit_preview import check_preview
+        check_preview(a, update, clear_x=180, blocked_x=50)
         a.fields[0].model.set_value("2000")
         a.inputs.apply()
         assert a.commit_button.enabled
@@ -275,6 +277,7 @@ def check_workflow(a, update):
     assert not a.commit_button.enabled
     a.cancel()
     a.open("move")
+    check_preview(a, update, clear_x=180, blocked_x=190)
     a.go(190.)
     assert not a.commit_button.enabled
     a.cancel()

@@ -45,7 +45,8 @@ class Nearest:
     neighbours in that radius. For order='margin' exempt pairs are shown as
     separate distance-only results with no rank. They never consume a margin slot.
     'complete' means a completed search with ranked candidates and no unresolved
-    competitors. Check 'missing' for individual A objects with no ranked match.
+    competitors. 'unranked' maps each A without a rank to the reason. It
+    includes unresolved and rule-exempt sources even if their pairs are listed.
     It does not say whether the returned verdicts are CLEAR. An optional max_rows
     budget aborts the query with an explicit error instead of truncating ties.
     """
@@ -70,10 +71,15 @@ class Nearest:
         self.a_ids = tuple(sorted({_id(self._scene, i) for i in a_ids}))
         self.b_ids = tuple(sorted({_id(self._scene, i) for i in b_ids}))
         self.total = len(self.a_ids)
-        self.done = self.queries = self.missing = self.pending = 0
+        self.done = self.queries = self.pending = 0
+        self.unranked = {}
         self.rows = []
         self.status = "RUNNING" if self.total and self.b_ids else "EMPTY"
         self._steps = self._run()
+
+    @property
+    def missing(self):
+        return len(self.unranked)
 
     @property
     def finished(self):
@@ -92,7 +98,8 @@ class Nearest:
     def _check_size(self, count):
         if self.max_rows is not None and len(self.rows) + count > self.max_rows:
             self.rows.clear()
-            self.done = self.missing = self.pending = 0
+            self.unranked.clear()
+            self.done = self.pending = 0
             self.status = "LIMIT"
             raise ValueError(f"More than {self.max_rows:,} results. Narrow A/B, K or the radius.")
 
@@ -141,8 +148,19 @@ class Nearest:
                 rows = yield from self._search(a, js, lower[js])
             self._check_size(len(rows))
             self.rows.extend(rows)
-            self.pending += sum(r["candidate"] == "review" for r in rows)
-            self.missing += not any(r["candidate"] == "ranked" for r in rows)
+            pending = sum(r["candidate"] == "review" for r in rows)
+            self.pending += pending
+            if not any(r["candidate"] == "ranked" for r in rows):
+                # An uncertain candidate takes priority over any exempt ones.
+                if pending:
+                    reason = "review"
+                elif rows:
+                    reason = "no_rule"
+                elif self.b_ids == (a,):
+                    reason = "self_only"
+                else:
+                    reason = "outside_radius"
+                self.unranked[a] = reason
             self.done += 1
             yield
         self.status = ("REVIEW" if self.pending else

@@ -15,8 +15,8 @@ display-only and never supplies poses for a collision decision.
 step and prints ``SELFTEST OK`` at the end.  It checks that the window works; the numbers
 themselves are pinned in tests/test_interview.py, without a window.
 
-The panel is in English because the font this application ships with has no Chinese
-glyphs (tried: they are drawn as question marks).
+Panel controls use English. On Windows, an installed Chinese font also renders
+plant names and IDs in the Kit panel.
 """
 
 from __future__ import annotations
@@ -77,19 +77,24 @@ from isaacsim import (
 # One interactive viewport, no independently clocked sensors. On Isaac Sim 6.2
 # multi-tick retained memory even for A -> B -> A, and NGX retained memory
 # across *distinct* sizes. Use two light bounces to reduce noise without DLSS.
-kit = SimulationApp(
-    {
-        "headless": args.check_workflow,
-        "hide_ui": False,
-        "max_bounces": 2,
-        "extra_args": [
-            "--/rtx/hydra/supportMultiTickRate=false",
-            "--/ngx/enabled=false",
-            *(["--/app/settings/persistent=false", "--/app/window/width=1360",
-               "--/app/window/height=980"] if args.check_workflow else []),
-        ],
-    }
-)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kit_fonts import font_options  # noqa: E402
+
+with font_options() as font_args:
+    kit = SimulationApp(
+        {
+            "headless": args.check_workflow,
+            "hide_ui": False,
+            "max_bounces": 2,
+            "extra_args": [
+                *font_args,
+                "--/rtx/hydra/supportMultiTickRate=false",
+                "--/ngx/enabled=false",
+                *(["--/app/settings/persistent=false", "--/app/window/width=1360",
+                   "--/app/window/height=980"] if args.check_workflow else []),
+            ],
+        }
+    )
 
 import carb  # noqa: E402
 import numpy as np  # noqa: E402
@@ -105,10 +110,7 @@ from omni.kit.viewport.utility.camera_state import ViewportCameraState  # noqa: 
 from pxr import Gf, Usd, UsdGeom  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-sys.path[:0] = [
-    os.path.join(ROOT, "python"),
-    os.path.dirname(os.path.abspath(__file__)),
-]
+sys.path.insert(0, os.path.join(ROOT, "python"))
 
 import controller as ctl  # noqa: E402
 import usd_view  # noqa: E402
@@ -306,6 +308,9 @@ class App(Workflow, EditWorkflow):
         if not reselect:
             self._last_pages.clear()
             self._last_edit = "Move"
+            warning = sc.plant.precision_warning if sc.external else ""
+            self.import_notice.text = warning
+            self.import_notice.visible = bool(warning)
             self.tools.reset()
             self.batch.reset()
             self.column_example.collapsed = True

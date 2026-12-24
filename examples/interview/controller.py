@@ -653,6 +653,12 @@ class Demo:
             path_mm = math.dist(xyz, start)
         action = {"preview": sc.editor.preview, "commit": sc.editor.commit,
                   "layout commit": sc.editor.commit_layout}[command]
+        # Replay the same input to Scene.move on both copies. Reading back a
+        # committed rotation and passing it through move normalises it twice.
+        # Expansion requires the pre-commit poses of all assembly members.
+        reference_goals = None
+        if command != "preview" and based_on == self.revision:
+            reference_goals, _ = sc.editor.expand_targets(based_on, roots)
         t0 = time.perf_counter()
         r = action(based_on, roots)
         ms = (time.perf_counter() - t0) * MM
@@ -663,8 +669,7 @@ class Demo:
         if status == "CLEAR":
             return self._reply(command, xyz, based_on, status, "path clear", ms, proven=path_mm, stop=xyz)
         if status == "ACCEPTED":
-            # Read the actual committed transforms, including all children.
-            self._sync_reference(goal=self.poses())
+            self._sync_reference(goal=reference_goals)
             if layout:
                 return self._reply(command, xyz, based_on, status, "layout committed", ms,
                                    violations=int(r["clashes"]))
@@ -679,18 +684,18 @@ class Demo:
         if sweep is None:
             reason = "support" if r.get("reason") == "support" else "end violation"
             return self._reply(command, xyz, based_on, status, reason, ms)
-        if len(sweep["hits"]["a"]):
-            limit = self._limit(sweep["hits"], 0)
-            reason = "path violation" if limit.violating else "near limit"
-            proven = stop = None
-            if sweep["certified"]:
-                t = float(sweep["t_safe"])
-                proven = t * path_mm
-                stop = tuple(a + t * (b - a) for a, b in zip(start, xyz))
-            return self._reply(command, xyz, based_on, status, reason, ms,
-                               proven=proven, stop=stop, limit=limit)
-        limit = self._limit(sweep["initial"], 0, violating=True)
-        return self._reply(command, xyz, based_on, status, "start violation", ms, limit=limit)
+        if "initial_index" in r:
+            limit = self._limit(sweep["initial"], r["initial_index"], violating=True)
+            return self._reply(command, xyz, based_on, status, "start violation", ms, limit=limit)
+        limit = self._limit(sweep["hits"], 0)
+        reason = "path violation" if limit.violating else "near limit"
+        proven = stop = None
+        if sweep["certified"]:
+            t = float(sweep["t_safe"])
+            proven = t * path_mm
+            stop = tuple(a + t * (b - a) for a, b in zip(start, xyz))
+        return self._reply(command, xyz, based_on, status, reason, ms,
+                           proven=proven, stop=stop, limit=limit)
 
     def _limit(self, table: dict, k: int, violating: bool | None = None) -> Limit:
         tag = self.scenario.model.tag

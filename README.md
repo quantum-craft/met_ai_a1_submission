@@ -13,7 +13,7 @@
 
 ## 換一座工廠驗證
 
-建置步驟見下方。完成後可直接開啟[外部場景](examples/plants/workshop.json)，也可按[格式說明](docs/場景格式.md)換成自己的三角網格。外部檔案不需要注錯清單、參考解或指定攝影機。
+建置步驟見下方。完成後可直接開啟[外部場景](examples/plants/workshop.json)，也可按[格式說明](docs/場景格式.md)換成自己的三角網格。外部檔案不需要注錯清單、參考解或指定攝影機。匯出前請核對[座標原點、中文字型及支承面](docs/場景格式.md#匯入前先核對)。若要讓設備貼樓板並和支柱維持 25 mm 間隙，請參考[三件物件範例](examples/plants/supported.json)。
 
 ```powershell
 C:\isaacsim\python.bat examples\interview\app.py --plant examples\plants\workshop.json

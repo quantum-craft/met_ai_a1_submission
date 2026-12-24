@@ -163,7 +163,10 @@ def check_external(a, update, shot=lambda _: None):
         frames()
 
     click, _, _ = pointer(frames)
-    data, _ = generate(seed=5089)
+    data, gaps = generate(seed=5089)
+    # Compute the expected set from the independent fixture oracle before renaming.
+    expected = {n for n, obj in enumerate(data["objects"])
+                if obj["role"] == "precision" and gaps[int(obj["id"][1:])] > 30}
     for n, obj in enumerate(data["objects"]):
         obj.update(id=f"unit-{n:05d}", floor=6 + 3*obj["floor"])
     with TemporaryDirectory() as temp:
@@ -238,3 +241,135 @@ def check_external(a, update, shot=lambda _: None):
         done()
         assert len(a.rows) == 1000 and a.scans.states["all"] == "BLOCKED"
         print("[inspect] error and retry passed", flush=True)
+
+        from kit_measure import check_unranked
+        check_unranked(a, update, expected, shot)
+
+        workshop = Path(__file__).resolve().parents[1] / "plants" / "workshop.json"
+        data = json.loads(workshop.read_text(encoding="utf8"))
+        data["objects"].reverse()
+        for i, obj in enumerate(data["objects"]):
+            obj["id"] = f"alternate-{i}"
+
+        def load():
+            path.write_text(json.dumps(data), encoding="utf8")
+            a.demo.open_plant(path)
+            a._mount(False, "Inspect")
+            a.show_outside()
+
+        def scan(scope, expected):
+            a.check_plant(scope, background=True)
+            done()
+            report = a._report
+            assert report["scope"] == scope and a.scans.states[scope] == expected
+            button = a.scan_all if scope == "all" else a.scan_building
+            label = expected.replace("_", " ")
+            assert button.enabled and label in button.text.upper(), button.text
+            assert label in a.scan_status.text.upper(), a.scan_status.text
+            if expected == "NO_CANDIDATES":
+                assert report["possible_pairs"] == 0 and not a.rows
+                assert "CLEAR" not in (button.text + a.scan_status.text).upper()
+            return report
+
+        load()
+        scan("all", "BLOCKED")
+        _check_reveal(a, frames)
+
+        # Both cases have zero exact queries. Only one has pairs to check.
+        post = next(obj for obj in data["objects"] if obj["role"] == "structure")
+        post["position"][0] += 100.
+        load()
+        far = scan("equipment_structure", "CLEAR")
+        assert far["possible_pairs"] > 0 and far["candidates"] == 0
+        data["objects"].remove(post)
+        load()
+        scan("equipment_structure", "NO_CANDIDATES")
+        shot("empty_scope")
+        scan("all", "CLEAR")
+        assert a.scans.states["equipment_structure"] == "NO_CANDIDATES"
+        scan("equipment_structure", "NO_CANDIDATES")
+        data["objects"] = [obj for obj in data["objects"] if obj["role"] == "precision"]
+        load()
+        assert scan("all", "NO_CANDIDATES")["objects"] == 1
+        print("[inspect] empty scopes and distant candidates passed", flush=True)
+
+        # The warning must survive a scan but disappear on opening a local plant.
+        data = json.loads(workshop.read_text(encoding="utf8"))
+        data["name"] = "精密設備區"
+        for i, obj in enumerate(data["objects"]):
+            obj["id"] = f"零件-{i}"
+            obj["position"][1] -= 2_712_000.
+        load()
+        assert a.import_notice.visible and "site origin" in a.import_notice.text
+        assert data["name"] in a.scenario_label.text
+        mapped = scan("all", "BLOCKED")
+        assert mapped["pending_count"] and "REVIEW" in a.scan_note.text
+        assert a.import_notice.visible and a.import_notice.computed_height > 0
+        shot("mapped")
+        data = json.loads(workshop.read_text(encoding="utf8"))
+        load()
+        assert not a.import_notice.visible
+        _check_glyphs(frames)
+        print("[inspect] coordinate warning, mixed verdicts and font checks passed", flush=True)
+
+
+def _check_glyphs(frames):
+    from kit_fonts import system_font
+    if system_font() is None:
+        return
+    import omni.ui as ui
+    window = ui.Window("Font check", width=220, height=96)
+    try:
+        with window.frame:
+            with ui.VStack(height=0):
+                with ui.HStack(width=0):
+                    name = ui.Label("設備支柱")
+                with ui.HStack(width=0):
+                    fallback = ui.Label("????")
+        frames()
+        assert name.computed_content_width > fallback.computed_content_width > 0
+    finally:
+        window.destroy()
+        frames()
+
+
+def _check_reveal(a, frames):
+    """A drawing toggle must leave the user's temporary visibility cut intact."""
+    def visible():
+        return {i for i in range(len(a.demo.scenario.model)) if a.view.visible_body(i)}
+
+    a.show_row(next(i for i, row in enumerate(a.rows) if row["regions"]))
+    ui = a.measure_ui
+    ui.set_mode("ghost")
+    frames()
+    before = visible()
+    ui.reveal_pair()
+    shown = visible()
+    assert shown < before and a.view.reveal is not None
+    pose, rev = a.camera_pose(), a.demo.revision
+    pair, region, metric = row_key(a.selected_row), a._region, a.metric.text
+    for toggle, button, caption in (
+            (a.toggle_intersection, a.show_button, "Show overlap"),
+            (a.toggle_intersection, a.show_button, "Hide overlap"),
+            (a.intersection_only, a.only_button, "Show pair"),
+            (a.intersection_only, a.only_button, "Overlap only")):
+        toggle()
+        frames()
+        assert button.text == caption
+        assert a.demo.revision == rev and row_key(a.selected_row) == pair
+        assert (a._region, a.metric.text) == (region, metric)
+        for actual, expected in zip(a.camera_pose(), pose):
+            np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-4)
+        if a._only:
+            assert not visible()
+        else:
+            assert a.view.background_mode == "ghost" and visible() == shown
+            assert ui.reveal.text == "Undo reveal"
+    ui.reveal_pair()
+    assert visible() == before and ui.reveal.text == "Reveal pair"
+    ui.reveal_pair()
+    assert visible() == shown
+    a.back()
+    frames()
+    assert a.view.reveal is None and visible() == before and a.demo.revision == rev
+    print("[inspect] ghost reveal, overlap toggles, undo and Back passed", flush=True)

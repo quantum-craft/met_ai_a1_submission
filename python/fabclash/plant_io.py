@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,7 +17,7 @@ import numpy as np
 
 from . import fab, shapes
 from ._fabclash import Policy
-from .editor import Editor, _is_solid
+from .editor import Editor, _SOLID_DEFECTS, _is_solid
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class Plant:
     ids: dict[str, int]
     movable: frozenset[int]
     _source: bytes = field(repr=False)
+    precision_warning: str = ""
 
     def save_copy(self, path: str | Path) -> Path:
         """Export one committed revision into a new file, never replacing an existing file."""
@@ -72,6 +74,36 @@ class Plant:
 _ROLES = {name: i for i, name in enumerate(fab.CLASS_NAMES)}
 _POLICIES = {"check": Policy.CHECK, "allow_contact": Policy.ALLOW_CONTACT, "ignore": Policy.IGNORE}
 _MAX_M = 1e9  # same translation range as Xform::from_matrix4
+
+
+def _precision_warning(model):
+    """Warn before the FP64 spacing changes at 2**19 m. Do not change the datum."""
+    xf = np.asarray(model.xf)
+    lo = np.asarray(model.mesh_lo)[model.mesh]
+    hi = np.asarray(model.mesh_hi)[model.mesh]
+    # Include geometry authored in survey coordinates even with zero translation,
+    # and the transformed extent of meshes that straddle the warning threshold.
+    center = xf[:, :3, 3] + (xf[:, :3, :3] @ ((lo + hi) / 2)[..., None])[..., 0]
+    radius = (np.abs(xf[:, :3, :3]) @ ((hi - lo) / 2)[..., None])[..., 0]
+    if max(np.abs(xf[:, :3, 3]).max(), np.abs(lo).max(), np.abs(hi).max(),
+           (np.abs(center) + radius).max()) >= 500_000:
+        return ("Large coordinates (500 km or more). Measurements may need REVIEW. "
+                "Subtract a common site origin before importing.")
+    return ""
+
+
+def _validate_asset(mesh):
+    report = mesh.diagnose()
+    if _is_solid(report):
+        return
+    issues = [f"{k}={report[k]}" for k in ("open_edges", *_SOLID_DEFECTS) if report[k]]
+    if report["inward"]:
+        issues.append("inward normals")
+    if not report["self_checked"]:
+        issues.append("self-intersection check incomplete")
+    if not report["volume"] > 0:
+        issues.append("nonpositive volume")
+    raise ValueError("solid failed diagnostics: " + (", ".join(issues) or "not closed"))
 
 
 def _fields(row, required, optional=()):
@@ -199,6 +231,7 @@ def parse_plant(data: dict) -> Plant:
     for asset, row in meshes.items():
         try:
             k = m.add_mesh(_name(asset), _mesh(row))
+            _validate_asset(m.meshes[k])
             if m.meshes[k].num_components != 1:
                 raise ValueError("give each solid its own asset and join placements with group")
         except ValueError as exc:
@@ -235,18 +268,19 @@ def parse_plant(data: dict) -> Plant:
         except ValueError as exc:
             raise ValueError(f"objects[{i}]: {exc}") from exc
 
-    # Editor validates all instantiated assets. Check unused library entries too.
-    for k in set(range(len(m.meshes))).difference(m.mesh):
-        if not _is_solid(m.meshes[k].diagnose()):
-            raise ValueError(f"meshes[{m.mesh_names[k]!r}]: solid failed diagnostics")
-    editor = Editor(m.build(), movable_roots=movable)
+    # Every mesh, including unused library entries, already passed the editor's
+    # solid check above while we still had its source name.
+    editor = Editor(m.build(), movable_roots=movable, strict_assets=False)
     for i, row in enumerate(objects):
         if "transform" in row:
             m.xf[i] = editor.transform(i)
     # Detached compact source for Save Copy, independent of changes to the
     # file on disk or the caller's decoded dictionary.
     source = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    return Plant(name, m, editor, ids, frozenset(movable), source)
+    warning = _precision_warning(m)
+    if warning:
+        logging.getLogger(__name__).warning("Plant %r. %s", name, warning)
+    return Plant(name, m, editor, ids, frozenset(movable), source, warning)
 
 
 def _unique(fields):

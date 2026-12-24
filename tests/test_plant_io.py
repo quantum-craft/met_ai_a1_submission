@@ -225,3 +225,58 @@ def test_policy_count_and_geometric_measure_are_distinct():
     sn = fc.measurement_snapshot(p.editor, model=p.model)
     assert not fc.plant_details(sn)["rows"]
     assert fc.measure_interference(sn, 0, 1)["overlap_m3"] == pytest.approx(.00049)
+
+
+@pytest.mark.parametrize("offset", (500_000., -2_712_000.))
+def test_survey_coordinates_warn_but_do_not_shift_or_rewrite(tmp_path, caplog, offset):
+    data = _scene()
+    for o in data["objects"]:
+        o["position"][1] += offset
+    matrix = np.eye(4)
+    matrix[:3, 3] = data["objects"][1].pop("position")
+    data["objects"][1]["transform"] = matrix.tolist()
+    p = parse_plant(data)
+    assert "site origin" in p.precision_warning and p.precision_warning in caplog.text
+    saved = load_plant(p.save_copy(tmp_path / "copy.json"))
+    for i in range(2):
+        assert saved.editor.transform(i)[1, 3] == offset
+    assert not parse_plant(_scene()).precision_warning
+
+
+def test_precision_warning_checks_transformed_extent_and_local_vertices():
+    data = _scene()
+    v, t = shapes.box()
+    v[:, 0] += 250_100.
+    data["meshes"]["asset"] = dict(vertices=v.tolist(), triangles=t.tolist())
+    data["objects"][0]["position"][0] = 250_000.
+    assert parse_plant(data).precision_warning
+    v[:, 0] += 300_000.
+    data["meshes"]["asset"]["vertices"] = v.tolist()
+    for o in data["objects"]:
+        o["position"][0] = -550_100.
+    assert parse_plant(data).precision_warning
+
+
+@pytest.mark.parametrize("used", (False, True))
+def test_diagnostics_name_the_defective_asset(used):
+    data = _scene()
+    v, t = shapes.box()
+    data["meshes"]["damaged panel"] = dict(vertices=v.tolist(), triangles=t[:-1].tolist())
+    if used:
+        data["objects"][0]["mesh"] = "damaged panel"
+    with pytest.raises(ValueError, match="damaged panel.*open_edges=3"):
+        parse_plant(data)
+
+
+def test_floor_contact_and_column_clearance_are_distinct():
+    plant = load_plant(WORKSHOP.with_name("supported.json"))
+    sn = fc.measurement_snapshot(plant.editor)
+    column, sensor = plant.ids["Pillar"], plant.ids["Sensor"]
+    for i in (column, sensor):
+        contact = fc.measure_interference(sn, i, plant.ids["Deck"])
+        assert contact["geometry"] == "contact" and contact["verdict"] == "CLEAR"
+    for scope in ("all", "equipment_structure"):
+        row, = fc.plant_details(sn, scope=scope)["rows"]
+        assert {row["a"], row["b"]} == {column, sensor}
+        assert row["surface_gap_m"] == pytest.approx(.020)
+        assert row["shortfall_m"] == pytest.approx(.005)

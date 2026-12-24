@@ -48,6 +48,7 @@ class MoveControls:
     def edited(self, _):
         if self._writing or not self.app.placing:
             return
+        self.keys.preview_requested = False
         self.dirty = True
         self.app.measure_ui.stop_pick()
         self.app.measure_ui.pick_buttons["edit"].enabled = False
@@ -71,6 +72,7 @@ class MoveControls:
 
     def fields_from_target(self):
         a = self.app
+        self.keys.preview_requested = False
         self._writing = True
         try:
             for field, value in zip(a.fields, self.coords.texts(self.world)):
@@ -290,6 +292,13 @@ class Keyboard:
         self._missing = 0
         self._enter_down = False
         self._field_action = None
+        self.preview_requested = False
+
+    def request_preview(self):
+        # A button click runs inside Kit's layout pass. Showing the result
+        # there can leave Commit and Cameras at the old (empty) card offsets.
+        # Consume the click on the next update, outside the widget traversal.
+        self.preview_requested = True
 
     def install(self):
         self.window = omni.appwindow.get_default_app_window()
@@ -326,6 +335,9 @@ class Keyboard:
 
     def watch(self, _event):
         c = self.c
+        if self.preview_requested:
+            self.preview_requested = False
+            c.apply()
         # A mouse grab can start before Kit transfers focus to its dock.
         # Native focus loss always cancels, including during that transfer.
         dragging = c.gizmo.dragging or c.app.overlay.dragging or c.app._editing

@@ -24,9 +24,10 @@ Results are dicts with ``status`` and ``revision``:
 
     CLEAR     preview: move passed the sweep or restoration passed the endpoint check
     ACCEPTED  commit: done; ``clashes`` is the plant-wide count afterwards
-    BLOCKED   refused; ``sweep`` (path or start pose), ``reason="endpoint"`` with
-              ``pairs``, or ``reason="support"``
-    REVIEW    the engine could not certify the path, or a status is unknown
+    BLOCKED   refused; ``sweep`` (path or start pose, with ``initial_index`` for a
+              confirmed starting violation), ``reason="endpoint"`` with ``pairs``,
+              or ``reason="support"``
+    REVIEW    no confirmed starting block, but path or endpoint remains unresolved
     STALE     the command was based on an older revision
     UPDATED   a rule was replaced and the whole scene rechecked
     EMPTY     no such design history step
@@ -417,16 +418,13 @@ class Editor:
             ids = np.array(list(goals), dtype=np.uint32)
             poses = np.stack(list(goals.values()))
             r = s.sweep(ids, poses, self._opts)
-            # A certified advancement bound does not settle the initial pose.
-            if (not r["certified"] or _UNKNOWN in r["hits"]["status"]
-                    or _UNKNOWN in r["initial"]["status"]):
-                return self._result("REVIEW", sweep=r)
-            if len(r["hits"]["t"]):
-                return self._result("BLOCKED", sweep=r)
-            # 4. Pairs already in violation where the move starts.  Refused, unless
-            #    this is a repair that provably pulls an exact clearance violation apart.
+            # The sweep excludes initial clashes from advancement. Even a certified
+            # t_safe says nothing about these pairs. Only an explicit monotone
+            # repair can excuse a known start violation.
             initial = r["initial"]
             for k, (a, b) in enumerate(zip(initial["a"], initial["b"])):
+                if initial["status"][k] == _UNKNOWN:
+                    continue
                 a, b = int(a), int(b)
                 repairable = (
                     repair
@@ -436,7 +434,12 @@ class Editor:
                     and self._separates(a, b, goals)
                 )
                 if not repairable:
-                    return self._result("BLOCKED", sweep=r)
+                    return self._result("BLOCKED", sweep=r, initial_index=k)
+            if (not r["certified"] or _UNKNOWN in r["hits"]["status"]
+                    or _UNKNOWN in initial["status"]):
+                return self._result("REVIEW", sweep=r)
+            if len(r["hits"]["t"]):
+                return self._result("BLOCKED", sweep=r)
             if not commit:
                 return self._result("CLEAR", sweep=r)
             return self._commit_endpoint(goals, ids, poses, resolved=len(initial["a"]))

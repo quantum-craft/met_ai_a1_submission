@@ -195,7 +195,7 @@ def measurement_snapshot(source, *, scene_id="scene", options=None, model=None,
 
 
 def _interval(q):
-    """Return a guarded surface-distance interval, never q['dist'] as its upper end."""
+    """Return (interval, witness failure). An interval alone does not validate points."""
     if q["incomplete"]:
         return None, "visit_budget"
     if q["ta"] < 0 or q["tb"] < 0:
@@ -210,13 +210,16 @@ def _interval(q):
     # These engineering guards do not account for survey/tessellation errors.
     local_guard = 64 * _EPS * q["scale_m"]
     guard = local_guard + 8 * math.ulp(q["world_scale_m"])
-    if err > local_guard or abs(world - span) > guard:
+    if abs(world - span) > guard:
         return None, "off_surface_witness"
     lo = max(0., q["lower"] - guard)
     hi = max(span, world) + 2 * err + guard
     if lo > hi or not math.isfinite(hi):
         return None, "inconsistent_bounds"
-    return (lo, hi), None
+    # Each candidate is within err of its own triangle, so the two
+    # projections bound the gap by span + 2*err even when the candidate
+    # positions themselves are too inaccurate to publish.
+    return (lo, hi), "off_surface_witness" if err > local_guard else None
 
 
 def _solid_relation(s, a, b, lo, hi, opts):
@@ -279,6 +282,9 @@ def measure_clearance(snapshot, a, b, *, abs_tol_m=1e-9, max_visits=0):
     r.update(visits=q["visits"], tri_tests=q["tri_tests"], exact=q["exact"])
     bounds, failure = _interval(q)
     if failure:
+        # An internal assembly face need not belong to the exterior union.
+        if bounds is not None and not assembly:
+            r.update(lower_m=bounds[0], upper_m=bounds[1], quality="bounded")
         r["reason"] = failure
         return r
     lo, hi = bounds

@@ -40,6 +40,7 @@ from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
 from fabclash import fab, shapes
 from framing import fit_distance, locate_view
 from ghost import GhostLayer, draft_picks
+from presentation import row_key
 
 # One colour per object class, in the order of fab.CLASS_NAMES.
 CLASS_COLOR = {
@@ -101,6 +102,7 @@ class PlantView:
         self._anchor = None
         self._volume_ids = set()
         self._pair = set()  # the same, for the highlighted pair
+        self._pair_key = None
         self._locator = None  # focused id and the visibility settings to restore
         self._ghost = GhostLayer(stage)
         self.reveal = None
@@ -323,9 +325,11 @@ class PlantView:
         if self.stage.GetPrimAtPath(path):
             self.stage.RemovePrim(path)
 
-    def _reset_selection(self):
+    def _reset_selection(self, pair_key=None):
         self._reset_locator()
-        self.reveal = None
+        if pair_key is None or pair_key != self._pair_key:
+            self.reveal = None
+        self._pair_key = pair_key
         self._remove_group("Inspection")
         self._remove_group("pair")
         self._pair.clear()
@@ -346,9 +350,12 @@ class PlantView:
 
     def inspection(self, poses, row, *, only=False, show=True, region=0):
         """Draw A and B using report order. Only an actual solved mesh can be red."""
-        self._reset_selection()
         try:
             a, b = row["a"], row["b"]
+            # Repainting an overlap replaces its prims but keeps the user's
+            # reveal. A different measurement or a changed pose invalidates it.
+            key = (row_key(row), *(np.asarray(poses[i], dtype=np.float64).tobytes() for i in (a, b)))
+            self._reset_selection(key)
             self._pair = {a, b}
             data = row.get("intersection_mesh")
             surfaces = None
@@ -510,7 +517,8 @@ class PlantView:
         if self._editing_subject and not (self._subject or self._pair or self._locator or selected):
             # A plant with no editable objects must not become an empty viewport.
             mode = "context"
-        if mode != "ghost":
+        # Overlap only temporarily isolates the mesh without leaving the pair.
+        if mode != "ghost" and not (self._only and mode == "isolate"):
             self.reveal = None
         if (selected == self._draft and mode == self.background_mode
                 and (mode != "ghost" or self._ghost.opacity == opacity)

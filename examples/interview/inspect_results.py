@@ -1,15 +1,40 @@
 """Ordering and policy labels for Inspect. No Kit or mutable scene state."""
+from fabclash.fab import STRUCT
+
 import catalog
 import presentation as p
 
 SCOPE_NAMES = {"all": "Whole plant", "equipment_structure": "Equipment x building"}
+NO_CANDIDATES_LABEL = "No candidates"
 SORTS = ("Filter order", "Largest overlap", "Largest shortfall", "Object IDs")
 
 
+def confirmed_count(report):
+    return sum(r.get("policy_verdict") == "BLOCKED" for r in report["rows"])
+
+
 def status(report):
+    # The policy decision and the completeness of the measurement are separate.
+    # A known violation remains blocking even if its exact dimensions need review.
+    if confirmed_count(report):
+        return "BLOCKED"
     if report["pending_count"] or not report["complete"]:
         return "REVIEW"
-    return "BLOCKED" if report["rows"] else "CLEAR"
+    if report["rows"]:
+        return "BLOCKED"
+    # The broad phase may discard every pair of a valid, well-separated scope.
+    return "NO_CANDIDATES" if report.get("possible_pairs") == 0 else "CLEAR"
+
+
+def empty_reason(report):
+    """Explain the missing input from the same scope and roles as the scan."""
+    if report["scope"] == "all":
+        return "A whole-plant check requires at least two objects."
+    if not report["objects"]:
+        return "No equipment or building components in this plant."
+    if not report["class_counts"].get(STRUCT):
+        return "No building components in this plant. Check object roles."
+    return "No equipment in this plant. Check object roles."
 
 
 def volume_bound(row):

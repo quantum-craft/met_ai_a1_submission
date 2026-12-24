@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import omni.ui as ui
 
 import presentation as p
-from inspect_results import SORTS, status as scan_state
+from inspect_results import NO_CANDIDATES_LABEL, SORTS, confirmed_count, empty_reason, status as scan_state
 from plant_tools import PlantTools, guarded_field
 from floor_controls import FloorControls
 from measure_ui import MeasureUI
@@ -16,7 +16,7 @@ ACTIVE = 0xFF875F18
 IDLE = 0xFF493E36
 DARK = 0xFF2E251E
 COLOUR = {"BLOCKED": p.RED, "CLEAR": p.GREEN, "ACCEPTED": p.GREEN, "REVIEW": p.GOLD,
-          "STALE": p.GOLD, "UPDATED": p.CYAN, "PENDING": p.GOLD}
+          "STALE": p.GOLD, "UPDATED": p.CYAN, "PENDING": p.GOLD, "NO_CANDIDATES": p.WHITE}
 
 
 def button(text, action, **kwargs):
@@ -106,7 +106,7 @@ def input_tools(app):
     with strip():
         app.coord_button = button("Offset (mm)", inputs.switch_units)
         app.coord_button.tooltip = "Switch between world position and offset from the initial pose"
-        app.apply_button = button("Apply preview", inputs.apply)
+        app.apply_button = button("Apply preview", inputs.keys.request_preview)
     app.coord_note = caption(color=p.MUTED, size=13)
     app.key_label = caption(color=p.CYAN, size=13)
     app.key_tools = ui.CollapsableFrame("Step & axis lock", collapsed=True, height=0)
@@ -231,6 +231,7 @@ def build(app):
                 app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect", background=True))
             app.scenario_label = ui.Label("", height=18, word_wrap=False, elided_text=True,
                                           style={"color": p.WHITE, "font_size": 13})
+            app.import_notice = caption(color=p.GOLD, size=13)
             app.view_status = caption(color=p.CYAN, size=13)
             app.return_view = button("Return view", app.return_from_locator, visible=False, height=25)
             app.alert = caption(color=p.GOLD)
@@ -496,21 +497,25 @@ def scan_summary(app, status, text, scope, stats="", note=""):
 
 
 def scan_report(app, label, report):
-    n = sum(r.get("policy_verdict") == "BLOCKED" for r in report["rows"])
+    n = confirmed_count(report)
     pending = report["pending_count"]
     bounded = report["bounded_volume_count"]
     status = scan_state(report)
     note = []
     if pending:
-        note.append(f"{pending:,} pending. " + ("Open Review for unresolved measurements."
+        note.append(f"REVIEW   /   {pending:,} pending. " + ("Open Review for unresolved measurements."
                                                if len(report["rows"]) > 1 else "See Technical details."))
     if report["asset_issues"]:
         note.append(f"{len(report['asset_issues']):,} assets require review. See Technical details.")
-    if app.demo.scenario.external:
+    if status == "NO_CANDIDATES":
+        note.append(empty_reason(report))
+    elif app.demo.scenario.external:
         note.append("Policy scan. Measure checks physical overlap even within contact tolerance.")
     if n:
         note.append("Select a pair to inspect and adjust." if not app._comparison else "Select a pair to see where and how much.")
-    scan_summary(app, status, f"{status}    /    {n} violation{'s' if n != 1 else ''}",
+    title = (NO_CANDIDATES_LABEL if status == "NO_CANDIDATES"
+             else f"{status}    /    {n} violation{'s' if n != 1 else ''}")
+    scan_summary(app, status, title,
                  f"{label}    /    {report['pose_kind']}    /    REV {report['revision']}\n"
                  "All floors, including cross-floor pairs. Visibility affects display only.",
                  f"{report['objects']:,} objects    /    {report['candidates']:,} exact queries\n"

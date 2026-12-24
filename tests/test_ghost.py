@@ -91,6 +91,64 @@ def test_pair_evidence_and_other_session_layers_survive_mode_switches(scene):
     assert list(session.subLayerPaths) == [other.identifier]
 
 
+def test_ghost_reveal_survives_pair_display_toggles(scene):
+    from inspection import Inspector, selected
+    view, demo = scene
+    inspector = Inspector(demo)
+    poses, row = selected(inspector.snapshot, inspector.measure_pair(0, 1))
+    eye = (3., -5., 8.)
+    view.inspection(poses, row)
+    view.cut_above(9.)
+    view.set_background("ghost", .12)
+    assert view.visible_body(2) and not view.visible_body(3)
+    view.reveal_pair(eye, poses)
+    cut, hidden = view.reveal
+    before = (cut, hidden.copy())
+    assert 2 in hidden and not view.visible_body(2)
+
+    for show, only in ((False, False), (True, False), (True, True), (True, False)):
+        view.inspection(poses, row, show=show, only=only)
+        # The UI temporarily requests isolation for Overlap only.
+        view.set_background("isolate" if only else "ghost", .12)
+        assert view.reveal == before and not view.visible_body(2)
+        assert view.cut_height == 9. and demo.revision == 0
+        assert bool(view.stage.GetPrimAtPath("/World/Inspection/Intersection")) == show
+        if only:
+            assert not visible(view, "Plant") and not view.foreground_ids
+        else:
+            assert view.background_mode == "ghost" and view.foreground_ids == {0, 1}
+            assert opacity(view, "structure") == pytest.approx(.12)
+    view.reveal_pair(eye, poses)
+    assert view.reveal is None and view.visible_body(2) and not view.visible_body(3)
+
+
+@pytest.mark.parametrize("change", ["pair", "revision", "pose", "context", "isolate", "back", "reload"])
+def test_ghost_reveal_belongs_to_one_pair_view(scene, change):
+    from inspection import Inspector, selected
+    view, demo = scene
+    inspector = Inspector(demo)
+    poses, row = selected(inspector.snapshot, inspector.measure_pair(0, 1))
+    view.inspection(poses, row)
+    view.set_background("ghost")
+    view.reveal_pair((3., -5., 8.), poses)
+    assert view.reveal and not view.visible_body(2)
+    if change == "pair":
+        view.inspection(*selected(inspector.snapshot, inspector.measure_pair(1, 0)))
+    elif change == "revision":
+        view.inspection(poses, dict(row, revision=row["revision"] + 1), show=False)
+    elif change == "pose":
+        poses[1][0, 3] += .25
+        view.inspection(poses, row, show=False)
+    elif change == "back":
+        view.clear_inspection()
+    elif change == "reload":
+        view.load(demo.scenario)
+    else:
+        view.set_background(change)
+    view.set_background("ghost")
+    assert view.reveal is None and view.visible_body(2)
+
+
 def test_draft_picks_locator_cut_and_reload(scene):
     view, demo = scene
     picks = {"a": 1, "b": 2}

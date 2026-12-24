@@ -6,9 +6,19 @@ import time
 import omni.ui as ui
 from fabclash.fab import CLASS_NAMES
 
+import catalog
+from floors import floor_label
 from nearest import Nearest
 from plant_tools import guarded_field
 import presentation as p
+
+
+UNRANKED = {
+    "outside_radius": "No candidate within radius",
+    "self_only": "Only itself in B",
+    "no_rule": "No applicable margin rule",
+    "review": "REVIEW / Uncertain measurement or radius",
+}
 
 
 def label(text="", color=p.WHITE):
@@ -21,7 +31,7 @@ def row():
 
 class Page:
     """Keep the active Kit controls alive while a click changes the page."""
-    def __init__(self, height, navigate):
+    def __init__(self, height, navigate, *, app=None):
         self.number = 0
         self.box = ui.VStack(height=0, spacing=3, visible=False)
         with self.box:
@@ -31,26 +41,34 @@ class Page:
             with self.pager:
                 self.prev = ui.Button("Prev", clicked_fn=lambda: navigate(self.number-1))
                 self.count = label()
+                self.jump = None
+                if app is not None:
+                    self.jump = guarded_field(app, ui.IntField(width=54))
+                    self.jump.tooltip = "Enter a page number."
+                    self.go = ui.Button("Go", width=40, clicked_fn=lambda: navigate(self.jump.model.as_int - 1))
                 self.next = ui.Button("Next", clicked_fn=lambda: navigate(self.number+1))
 
     def hide(self):
         self.box.visible = False
 
     def show(self, items, number, describe, select, empty=""):
-        self.number = number
         n = len(items)
+        pages = max(1, (n + len(self.buttons) - 1) // len(self.buttons))
+        self.number = number = min(max(0, number), pages - 1)
+        if self.jump is not None:
+            self.jump.model.set_value(number + 1)
         self.empty.visible = not n
         self.empty.text = empty
-        for k, btn in enumerate(self.buttons, 5*number):
+        for k, btn in enumerate(self.buttons, len(self.buttons)*number):
             btn.visible = k < n
             if k < n:
                 item = items[k]
                 btn.text, btn.tooltip = describe(item)
                 btn.set_clicked_fn(lambda i=item: select(i))
-        self.pager.visible = n > 5
+        self.pager.visible = pages > 1
         self.prev.enabled = number > 0
-        self.next.enabled = (number+1)*5 < n
-        self.count.text = f"{number+1} / {(n+4)//5}"
+        self.next.enabled = number + 1 < pages
+        self.count.text = f"{number+1} / {pages}"
         self.box.visible = bool(n or empty)
 
 
@@ -195,7 +213,19 @@ class Batch:
             self.order.add_value_changed_fn(lambda _: self.invalidate())
             self.run = ui.Button("Find nearest", height=26, clicked_fn=self.start)
             self.info = label(color=p.CYAN)
-            self.results = Page(40, self.page)
+            self.switch_list = ui.Button("", height=26, visible=False, clicked_fn=self.toggle_list)
+            self.results = Page(40, self.page, app=app)
+            self.sources = ui.VStack(height=0, spacing=3, visible=False)
+            self.source_ids = ()
+            with self.sources:
+                self.source_summary = label(color=p.GOLD)
+                with row():
+                    ui.Label("Filter A", width=56)
+                    self.source_filter = guarded_field(app, ui.StringField())
+                    self.source_filter.tooltip = "Filter unranked sources by name, role or #local ID."
+                    ui.Button("Reset", width=58, clicked_fn=lambda: self.source_filter.model.set_value(""))
+                self.source_page = Page(40, self.show_sources, app=app)
+                self.source_filter.model.add_value_changed_fn(lambda _: self.filter_sources())
         self.syncing = False
 
     def _change_mode(self, model):
@@ -225,6 +255,9 @@ class Batch:
         self.job = self.iterator = None
         self._generation += 1
         self.results.hide()
+        self.switch_list.visible = self.sources.visible = False
+        self.source_ids = ()
+        self.source_filter.model.set_value("")
         self.info.text = message
         self.run.text = "Search radius" if self.query_mode.as_int else "Find nearest"
 
@@ -277,8 +310,8 @@ class Batch:
     def current(self):
         a = self.app
         return (self.job is not None and a.mode == "Measure" and not a._column
-                and a.inspector.snapshot is self.job.snapshot
-                and self.job.snapshot.is_current(a.demo.scenario.editor))
+                and self.job.snapshot.is_current(a.demo.scenario.editor)
+                and a.inspector.snapshot is self.job.snapshot)
 
     def step(self):
         if self.iterator is None:
@@ -294,6 +327,11 @@ class Batch:
             self.iterator = None
             self.run.text = "Search again"
             self.page(0)
+            if self.job and self.job.missing:
+                self.switch_list.visible = bool(self.job.rows)
+                self.switch_list.text = f"View unranked sources   ({self.job.missing:,})"
+                if not self.job.rows:
+                    self.toggle_list()
         except (ValueError, IndexError, RuntimeError, ImportError, OverflowError) as exc:
             self.invalidate(f"REVIEW   /   {exc}")
         else:
@@ -301,6 +339,8 @@ class Batch:
             self.info.text = f"{self.scope}\nSearching   {j.done:,} / {j.total:,} sources   /   {j.queries:,} exact queries"
 
     def page(self, number):
+        if self.iterator is not None or self.sources.visible:
+            return
         if not self.current():
             self.invalidate("Changed revision. Search again.")
             return
@@ -312,7 +352,7 @@ class Batch:
             note += f"   /   {job.missing:,} {noun} without a ranked result"
         if not n:
             note = ("No candidates within this radius. Try a larger radius or Nearest K."
-                    if self.query_mode.as_int else "No distinct candidates. Check A and B.")
+                    if "outside_radius" in job.unranked.values() else "No distinct candidates. Check A and B.")
             noun = "source" if job.total == 1 else "sources"
             note += f"   /   {job.total:,} {noun} without a match"
         if job.status == "REVIEW":
@@ -327,6 +367,56 @@ class Batch:
             return text, text
 
         self.results.show(job.rows, number, describe, lambda entry: self.open(entry, token))
+
+    def toggle_list(self):
+        if not self.current() or self.iterator is not None or not self.job.missing:
+            return
+        if self.sources.visible:
+            if self.job.rows:
+                self.sources.visible = False
+                self.switch_list.text = f"View unranked sources   ({self.job.missing:,})"
+                self.page(self.results.number)
+            return
+        self.switch_list.text = f"Back to pairs   ({len(self.job.rows):,})"
+        self.results.hide()
+        self.sources.visible = True
+        self.filter_sources()
+
+    def filter_sources(self):
+        if not self.sources.visible or not self.current():
+            return
+        model = self.app.demo.scenario.model
+        query = self.source_filter.model.as_string.strip()
+        ids = self.job.unranked
+        if query:
+            ids = (i for i in catalog.matching(model, query) if i in self.job.unranked)
+        self.source_ids = tuple(ids)
+        self.source_summary.text = (f"Unranked A   /   {len(self.source_ids):,} of {self.job.missing:,}"
+                                    "   /   Select to locate")
+        self.show_sources(0)
+
+    def show_sources(self, number):
+        if not self.sources.visible or not self.current():
+            return
+        model = self.app.demo.scenario.model
+        token = self._generation
+
+        def describe(i):
+            name = model.tag[i]
+            short = name if len(name) <= 22 else name[:19] + "..."
+            floor = floor_label(model, model.floor[i])
+            reason = UNRANKED[self.job.unranked[i]]
+            title = f"#{i} {short}   /   {floor}"
+            tip = f"#{i} {name}   /   {CLASS_NAMES[model.cls[i]]}   /   {floor}"
+            return f"{title}\n{reason}", f"{tip}\n{reason}\nLocate without changing A or B."
+
+        self.source_page.show(self.source_ids, number, describe,
+                              lambda i: self.locate_source(i, token), "No matching sources. Reset the filter.")
+
+    def locate_source(self, i, token):
+        if (token == self._generation and self.sources.visible and not self.app._detail
+                and self.current() and i in self.job.unranked):
+            self.app.locate_object(i)
 
     def format_row(self, entry):
         tags = self.app.demo.scenario.model.tag
@@ -346,7 +436,7 @@ class Batch:
         return f"{rank}{ids}\n{state}   /   {measure}"
 
     def open(self, entry, token):
-        if token != self._generation or not self.current() or self.app._detail:
+        if token != self._generation or not self.current() or self.app._detail or self.sources.visible:
             return
         self.opening = True
         a = self.app
