@@ -31,7 +31,7 @@
 
 ### 為什麼全廠結果看不到 Previous region
 
-[app.py 的 _paint_selection](../examples/interview/app.py#L1025) 要求資料完整、有交集網格且交區數大於一。[panel.py](../examples/interview/panel.py) 依按鈕可用性決定整列顯示。[next_region](../examples/interview/app.py#L1167) 只改動這一對內的交區序號。三處均未依檢測範圍分支。
+[app.py 的 _paint_selection](../examples/interview/app.py#L1036) 要求資料完整、有交集網格且交區數大於一。[panel.py](../examples/interview/panel.py) 依按鈕可用性決定整列顯示。[next_region](../examples/interview/app.py#L1188) 只改動這一對內的交區序號。三處均未依檢測範圍分支。
 
 在 **injected / REV 0** 中，使用 GUI 同一條 `Inspector.scan → inspection.selected` 資料路徑逐一取出網格，並比較同一配對在兩個範圍的證據。下表的序號只適用本次未篩選的清單，不可寫入 UI 邏輯。
 
@@ -62,8 +62,8 @@ Interior point (m)                  X …   Y …   Z …
 
 ### 實作切入點
 
-1. 在 [go_page](../examples/interview/app.py#L892) 將 `visible_rows → matching_rows` 的完整有序索引保留下來，再用 [catalog.page](../examples/interview/catalog.py) 切成每頁 20 筆。建立從 row_key 到當前位置的對照。用「已套用」的搜尋值，避免尚未送出的文字改變導覽。
-2. 在 [detail](../examples/interview/panel.py#L161) 第一排下新增配對列。按鍵用清單中的相對位置查索引。跨頁時同步頁碼和回呼代次，核對目前快照與配對身分，沿用 [show_row 和 _inspect](../examples/interview/app.py#L984)。不可用原陣列下標直接加減，也不可把當頁按鈕當成全清單。
+1. 在 [go_page](../examples/interview/app.py#L903) 將 `visible_rows → matching_rows` 的完整有序索引保留下來，再用 [catalog.page](../examples/interview/catalog.py) 切成每頁 20 筆。建立從 row_key 到當前位置的對照。用「已套用」的搜尋值，避免尚未送出的文字改變導覽。
+2. 在 [detail](../examples/interview/panel.py#L162) 第一排下新增配對列。按鍵用清單中的相對位置查索引。跨頁時同步頁碼和回呼代次，核對目前快照與配對身分，沿用 [show_row 和 _inspect](../examples/interview/app.py#L995)。不可用原陣列下標直接加減，也不可把當頁按鈕當成全清單。
 3. 同一輪調查只保存一次進入鏡頭。換配對時清除先前的紅色網格、標記、量測線和編輯權限，歸回新配對第 1 區，重新取景，保留使用者選的背景模式。取證失敗時顯示 REVIEW，不殘留上一對的數字。只查新配對，不重跑全廠。
 4. 首版開給 Inspect 有效結果。Measure 批次清單可共用並改稱 Previous／Next result，因為也有合格配對。Edit 只可導覽同一個已完成的終點查詢。拖動、產生下一個 target、獨立復位預覽、換廠或改版時使舊導覽失效。文字欄和拖曳不攔截快捷鍵，保留 [左右鍵切交區](../examples/interview/move_controls.py)。
 5. 複驗全廠第 5 → 6 → 7 → 6 筆、單筆三交區、Short 四筆排序、Review 一筆、無結果、外廠第 20 ↔ 21、820 ↔ 821、末筆、Back 及點擊過期按鈕。外廠已離線核對分頁資料邊界，尚待實際按鈕、鍵盤與捲動測試。
@@ -113,7 +113,7 @@ Overlap only 暫時只顯示交集與標記。切回 Show pair 時恢復先前�
 
 ### 接入程式與測試
 
-1. 把 [isolate](../examples/interview/app.py#L1154) 的布林狀態改為三態。將「載入配對網格」和「只改背景」拆開。現有 `_paint_selection → inspection → _reset_selection` 會移除再建立配對與交集。背景切換不需要這條路徑。
+1. 把 [isolate](../examples/interview/app.py#L1175) 的布林狀態改為三態。將「載入配對網格」和「只改背景」拆開。現有 `_paint_selection → inspection → _reset_selection` 會移除再建立配對與交集。背景切換不需要這條路徑。
 2. 由 [PlantView._apply_visibility](../examples/interview/usd_view.py#L748) 統一計算前景、背景及不可見物件。明確處理 instancer 之外的 committed、target、stop、alternative。編輯模式直接套舊的 isolated 會連主體一起藏起來。隱藏集合變更時才更新遮罩，避免在每次拖動時重建全廠。
 3. 背景用可移除的獨立圖層，保留相機和其他工具的 Session 內容。非主體的獨立複本需另外套背景材質。新選取從實例升為前景時先排除背景副本。換場、例外、結束視窗及重新建立 /World 前清理本工具的覆寫。工作區輪廓改用專屬材質。
 4. Ghost 仍被多層樓板擋住時，提供「暫時隱藏上方」及「只看主體」，標示目前裁切高度，保留可復原的外觀。選取工具預設排除不顯示的物件和繪圖輔助物，另提供明確選取背景物件的操作。
@@ -123,7 +123,7 @@ Overlap only 暫時只顯示交集與標記。切回 Show pair 時恢復先前�
 
 ### U20、U23、U25　先讓人知道正在做什麼
 
-- [panel.py](../examples/interview/panel.py) 的輸入列放在第一行，查找器預設收合，進入 Measure 又會由 [switch_mode](../examples/interview/app.py#L467) 呼叫 measure_ids。調整為初次進入時顯示「選第一件 → 選第二件或找最近 → 量測」。若從有效配對進入，提供「沿用這對」和「重新選取」。本機 ID 留在進階輸入。
+- [panel.py](../examples/interview/panel.py) 的輸入列放在第一行，查找器預設收合，進入 Measure 又會由 [switch_mode](../examples/interview/app.py#L478) 呼叫 measure_ids。調整為初次進入時顯示「選第一件 → 選第二件或找最近 → 量測」。若從有效配對進入，提供「沿用這對」和「重新選取」。本機 ID 留在進階輸入。
 - [搜尋列](../examples/interview/plant_tools.py) 改為依目前步驟顯示一個主要動作，例如「選作 A」或「選作 B」，另有「查看位置」。Edit 的選取只顯示「編輯此件」和權限原因。在 Measure 結果中提供明確的「轉到 Edit」，避免查找時誤入編輯。
 - 面板持續顯示正在查看的名稱、類別、樓層及已選 A 和 B，視埠使用相同標記與文字。查看只改鏡頭和提示，不改 A/B。換任一端立即移除舊距離、交區、判定及提交入口，保留另一端。允許交換、清空、重新選取。防止同一件佔兩端。切換成外部場景時不可殘留上一座廠的身分。
 - **U20 排版先重現再修。** [card 與 detail_box](../examples/interview/panel.py) 使用自動高度、重疊背景、換行文字和動態顯隱。已知截圖顯示 Inspect 取消復位及 Measure 都會遮擋，拖分隔線沒有解除。尚無證據能將根因鎖定在某個容器。先記錄每次變更後連續數幀的實際位置、底邊和內容高度。讓結果、操作、圖例及 Technical details 放在同一垂直流中，避免背景決定高度。必要時用 Frame 在下一輪只重建明細，保留輸入、捲動與回呼代次。不要靠固定補白或人工拉寬面板。[Kit Frame](https://docs.omniverse.nvidia.com/kit/docs/omni.ui/latest/omni.ui/omni.ui.Frame.html)
@@ -190,7 +190,7 @@ Kit 的 request_query 文件保證光標命中的 Prim 路徑和世界位置。R
 
 ### U01–03、U05、U07、U09、U12　樓層與鏡頭
 
-[現有 VIEWS](../examples/interview/app.py) 有固定鏡頭，[_mode](../examples/interview/app.py#L371) 會跳過 Measure。將樓層控制移到三個分頁都能使用的檢視列。顯示例如「檢視 • 五樓剖面」「檢測 • 全廠，含跨樓層」。選單保留完整外觀、可用樓層和恢復上一視角。
+[現有 VIEWS](../examples/interview/app.py) 有固定鏡頭，[_mode](../examples/interview/app.py#L382) 會跳過 Measure。將樓層控制移到三個分頁都能使用的檢視列。顯示例如「檢視 • 五樓剖面」「檢測 • 全廠，含跨樓層」。選單保留完整外觀、可用樓層和恢復上一視角。
 
 - **U01、U02**　把來源標籤、使用者看到的樓名和裁切標高分開。內建模型的樓層從 0 開始，[屋頂多一層板](../python/fabclash/fab.py)，不能把標籤個數當成可使用樓層數。外部標籤可能不連續或沒有樓名。未指定的 −1 不可誤標地下室。
 - **U03**　載入時收集實際樓層、範圍和可用標高，排序後動態生成選單。缺標高時用同層物件的垂直分布估計取景，標明估算並可手調。資料無法區分時提供高度滑桿和完整視圖。跨層構件不因標籤不同被排除。現有 cut_above 隱藏整個位於切面上的物件，無法將跨層網格真正切成兩半，介面應寫明。
@@ -199,7 +199,7 @@ Kit 的 request_query 文件保證光標命中的 Prim 路徑和世界位置。R
 
 ### U04、U06、U08　每次檢測都能追蹤
 
-[check_plant](../examples/interview/app.py#L651) 目前同步取回報告。[scan_summary](../examples/interview/panel.py#L488) 用文字前綴決定選取色。應改由資料中的範圍和狀態驅動，不解析英文標題。以每個範圍獨立保存上次完成版本、查詢序號、結果及計時。
+[check_plant](../examples/interview/app.py#L662) 目前同步取回報告。[scan_summary](../examples/interview/panel.py#L520) 用文字前綴決定選取色。應改由資料中的範圍和狀態驅動，不解析英文標題。以每個範圍獨立保存上次完成版本、查詢序號、結果及計時。
 
 | 按鈕狀態 | 底色與文字 | 操作 |
 |---|---|---|

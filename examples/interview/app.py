@@ -54,8 +54,16 @@ parser.add_argument(
 )
 parser.add_argument("--check-workflow", action="store_true",
                     help="Run headless checks with Kit-local input events and no desktop cursor.")
+parser.add_argument("--check-panel", metavar="DIR", help="Run isolated panel checks and capture screenshots.")
+parser.add_argument("--test-dpi", type=float, choices=(1., 1.25, 1.5))
+parser.add_argument("--test-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
 parser.add_argument("--kit-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.check_panel:
+    args.check_workflow = True
+if (args.test_dpi or args.test_size) and not args.check_workflow:
+    parser.error("Test dimensions require a headless check")
+test_width, test_height = args.test_size or (1360, 980)
 if args.check_workflow:
     if args.selftest or args.plant:
         parser.error("--check-workflow uses its own test plants")
@@ -90,8 +98,9 @@ with font_options() as font_args:
                 *font_args,
                 "--/rtx/hydra/supportMultiTickRate=false",
                 "--/ngx/enabled=false",
-                *(["--/app/settings/persistent=false", "--/app/window/width=1360",
-                   "--/app/window/height=980"] if args.check_workflow else []),
+                *(["--/app/settings/persistent=false", f"--/app/window/width={test_width}",
+                   f"--/app/window/height={test_height}"] if args.check_workflow else []),
+                *([f"--/app/window/dpiScaleOverride={args.test_dpi}"] if args.test_dpi else []),
             ],
         }
     )
@@ -213,6 +222,8 @@ class App(Workflow, EditWorkflow):
             log(self.backend_error)
         self.inputs = MoveControls(self)
         panel.build(self)
+        self._panel_update = omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(
+            lambda _: panel.reflow(self), name="fabclash panel resize")
         self.scans = ScanPanel(self)
         if args.plant:
             self._mount(False, "Inspect")
@@ -1089,7 +1100,12 @@ class App(Workflow, EditWorkflow):
     def fit_pair_view(self):
         if self._detail and self._poses:
             self.focus_note.visible = False
-            self._aim_pair(*self.frame_plant(poses=self._poses))
+            self._aim_pair(*self.frame_plant(poses=self._poses, direction=self.view_direction()))
+
+    def view_direction(self):
+        eye, target, _ = self.camera_pose()
+        ray = np.subtract(eye, target)
+        return ray / np.linalg.norm(ray) if np.linalg.norm(ray[:2]) > 1e-6 else np.array([1., -2., 1.])
 
     def focus(self, close=True):
         r = self.selected_row
@@ -1103,6 +1119,14 @@ class App(Workflow, EditWorkflow):
                                  previous=self.camera_pose()[0], close=close, view=self.view, only=self._only)
             if frame is not None:
                 eye, target, zoom, obscured = frame
+                # Start with context for compact pairs. Keep the witness view
+                # for tiny features in large structures and explicit Focus.
+                if not close and not self._only and self.view.background_mode == "isolate":
+                    pair_eye, center = self.frame_plant(poses=self._poses)
+                    ratio = np.linalg.norm(pair_eye - center) * zoom / np.linalg.norm(eye - target)
+                    if 1 < ratio < 8:
+                        self._aim_pair(pair_eye, center)
+                        return
                 self._aim_pair(eye, target, focal=self._focal * zoom)
                 if obscured and not self._only and self._show_overlap:
                     self.focus_note.text = "View partly obstructed. Try Overlap only."
@@ -1143,10 +1167,7 @@ class App(Workflow, EditWorkflow):
         radius = np.linalg.norm(np.abs(delta-old) + hi-lo) * .5 + diameter * .5
         w, h = self.viewport.resolution
         tangent = .5 * self._aperture / self._focal / max(1., w / max(1,h))
-        side = np.cross(delta-old, [0., 0., 1.])
-        ray = np.array([1., -2., 1.])
-        if np.linalg.norm(side) > 1e-6:
-            ray = side / np.linalg.norm(side) + [0., 0., .55]
+        ray = self.view_direction()
         distance = max(.2, radius * np.hypot(1., tangent) / tangent)
         self.set_cut(hi[2] + max(delta[2],old[2]) + .2 * diameter)
         self._camera(center + ray * distance / np.linalg.norm(ray), center)
@@ -1718,9 +1739,9 @@ class App(Workflow, EditWorkflow):
             "25,483 objects, 19,902,056 triangles",
             "324,678,903 possible pairs",
             "23,794 of them reached the exact query",
-            "0 violations",
+            "0 reported pairs",
         )
-        shows("clean verdict", self.scan_status, "CLEAR")
+        shows("clean verdict", self.scan_status, "CLEAR", "0 violations")
         self.look("Outside")
         shot("01_clean_outside")
         self.floor_controls.show(3)
@@ -1731,7 +1752,7 @@ class App(Workflow, EditWorkflow):
         )
         self.open("injected")
         self.check_plant()
-        shows("4.1-3", self.plant_label, "12 violations")
+        shows("4.1-3", self.plant_label, "12 reported pairs")
         shows("plant verdict", self.scan_status, "BLOCKED", "12 violations")
         expect("rows in the list", len(self.rows), 12)
         shot("03_injected_list")
@@ -1894,7 +1915,8 @@ class App(Workflow, EditWorkflow):
         shows("4.3-8", self.revision_label, "revision 1", "committed offset 50.000 mm")
         shot("10_replay_stale")
         self.check_plant()  # from scratch, on the reference copy; raises if it disagrees with the editor
-        shows("4.3-9", self.plant_label, "25,483 objects", "0 violations")
+        shows("4.3-9", self.plant_label, "25,483 objects", "0 reported pairs")
+        shows("4.3-9 verdict", self.scan_status, "CLEAR", "0 violations")
 
         # ---- 4.4 a rule change (scenario 2)
         reset()
@@ -2101,6 +2123,11 @@ def create_app():
 def main():
     app = create_app()
     try:
+        if args.check_panel:
+            from kit_panel import check_panel
+            check_panel(app, kit.update, args.check_panel, args.test_dpi)
+            log("PANEL CHECKS OK")
+            return
         if args.check_workflow:
             from kit_workflow import check_workflow
             check_workflow(app, kit.update)
@@ -2120,6 +2147,7 @@ def main():
             app.batch.step()
             kit.update()
     finally:
+        app._panel_update = None
         app.scans.close()
         app.inputs.keys.close()
         app.measure_ui.picker.close()

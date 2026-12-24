@@ -126,13 +126,14 @@ def measure(app):
     app.measure_labels, app.choose = {}, {}
     for side, tint in (("a", p.CYAN), ("b", p.GOLD)):
         with ui.HStack(height=0, spacing=5):
-            app.choose[side] = button("", lambda k=side: app.choose_side(k), width=96, height=26)
+            app.choose[side] = button("Find object " + side.upper(), lambda k=side: app.choose_side(k),
+                                      width=112, height=26)
             app.measure_labels[side] = caption(color=tint, size=13)
             app.measure_ui.pick_button(side)
     with strip(28):
         app.measure_now = button("Measure pair", app.measure_ids)
         app.swap_button = button("Swap", app.swap_pair, width=70)
-        button("Reset pair", app.reset_pair, width=92)
+        app.reset_button = button("Reset pair", app.reset_pair, width=92)
     app.measure_hint = caption(color=p.CYAN, size=13)
     app.advanced_ids = ui.CollapsableFrame("Advanced / local IDs", collapsed=True, height=0)
     with app.advanced_ids:
@@ -186,7 +187,8 @@ def detail(app):
                     ui.Label(axis, width=22, style={"font_size": 15, "color": colour})
                     app.locations.append((ui.Label("", style={"font_size": 15}),
                                           ui.Label("", style={"font_size": 15})))
-        app.note = caption(color=p.GOLD)
+    # A wrapped warning must reserve space before the next row of buttons.
+    app.note = caption(color=p.GOLD)
     app.actions = ui.VStack(height=0, spacing=3)
     with app.actions:
         with strip(30):
@@ -204,9 +206,36 @@ def detail(app):
         app.compare_button.tooltip = "Read-only comparison with the design placement"
 
 
+def reflow(app):
+    # Kit may keep the last content width when only the splitter moves.
+    # Measure the outer dock, not the potentially stale child rectangle.
+    w = app.window
+    width = ui.Workspace.get_dock_id_width(w.dock_id) if w.docked else w.width
+    if not w.visible or width <= 0:
+        return
+    # A previously hidden row (e.g. Show overlap after Undo) can bring
+    # its old minimum width back even if the dock size has not changed.
+    # Switching between contact, overlap and a gap changes the number
+    # of rows. Kit may reuse the shorter card until the next resize.
+    clipped_table = False
+    if app.detail_card.visible and app.point_table.visible:
+        z = app.locations[-1][0]
+        clipped_table = (z.screen_position_y + z.computed_height >
+                         app.detail_card.screen_position_y + app.detail_card.computed_height + 1)
+    if not clipped_table and app.form.computed_width <= width and app.canvas.computed_width <= width:
+        app.stale_size = None
+        return
+    size = (width, app.form.computed_width, app.canvas.computed_width, clipped_table)
+    if size != app.stale_size:
+        app.stale_size = size
+        w.frame.set_style(app.panel_style)
+        w.frame.invalidate_raster()
+
+
 def build(app):
     w = app.window = ui.Window("fabclash", width=540, height=930)
-    w.frame.set_style({
+    app.stale_size = None
+    app.panel_style = {
         "Button": {"background_color": IDLE, "border_radius": 4},
         "Button:hovered": {"background_color": 0xFF745E4B},
         "Button:pressed": {"background_color": ACTIVE},
@@ -216,11 +245,13 @@ def build(app):
         "Field": {"background_color": DARK, "color": p.WHITE},
         "CollapsableFrame": {"background_color": 0xFF38312B, "secondary_color": DARK},
         "CollapsableFrame.Title": {"font_size": 14, "color": p.WHITE},
-    })
+    }
+    w.frame.set_style(app.panel_style)
     with w.frame:
-        with ui.VStack(spacing=5):
+        app.form = ui.VStack(spacing=5)
+        with app.form:
             with ui.HStack(height=24):
-                app.heading = ui.Label("", style={"font_size": 15, "color": p.CYAN})
+                app.heading = ui.Label("", elided_text=True, style={"font_size": 14, "color": p.CYAN})
                 app.undo_button = button("Undo", lambda: app.history_step("undo"), width=55, visible=False)
                 app.redo_button = button("Redo", lambda: app.history_step("redo"), width=55, visible=False)
                 app.rev_badge = ui.Label("", width=0, style={"color": p.MUTED})
@@ -229,8 +260,7 @@ def build(app):
                 app.tabs["Edit"] = button("1  Edit", app.enter_edit)
                 app.tabs["Measure"] = button("2  Measure", lambda: app.switch_mode("Measure"))
                 app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect", background=True))
-            app.scenario_label = ui.Label("", height=18, word_wrap=False, elided_text=True,
-                                          style={"color": p.WHITE, "font_size": 13})
+            app.scenario_label = caption(size=13)
             app.import_notice = caption(color=p.GOLD, size=13)
             app.view_status = caption(color=p.CYAN, size=13)
             app.return_view = button("Return view", app.return_from_locator, visible=False, height=25)
@@ -242,7 +272,8 @@ def build(app):
                 placement(app)
             app.scroll = ui.ScrollingFrame(horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF)
             with app.scroll:
-                with ui.VStack(height=0, spacing=6):
+                app.canvas = ui.VStack(height=0, spacing=6)
+                with app.canvas:
                     app.inspect_bar = ui.VStack(height=0, spacing=4)
                     with app.inspect_bar:
                         app.sample_bar = strip()
@@ -415,6 +446,7 @@ def layout(app):
     app.restore_button.visible = restoring
     app.original_button.text = "Cancel restore" if restoring else "Original"
     app.detail_box.visible = app.detail_card.visible = app.legend_label.visible = detail
+    app.note.visible = detail and bool(app.note.text)
     if not detail:
         app.pair_bar.visible = app.fit_pair.visible = app.focus_note.visible = False
         app.actions.visible = app.compare_bar.visible = app.overlap_bar.visible = False
@@ -444,7 +476,7 @@ def repair_actions(app):
         if pick.note:
             notes.append(f"{side}  {pick.note}")
         widget.tooltip = f"#{pick.body}  {pick.note or 'Edit the design placement'}"
-    app.repair_note.text = "   /   ".join(notes)
+    app.repair_note.text = "\n".join(notes)
     app.repair_note.visible = bool(notes)
 
 

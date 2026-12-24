@@ -944,7 +944,7 @@ class Overlay:
         dark = ui.color(.01, .02, .04)
         with self._picks:
             for side, i, name, point in marks:
-                text = f"{side.upper()}  #{i}  {name}"
+                text = f"{side.upper()}  #{i}  {name}" if name else side.upper()
                 colour = ui.color(.35, .82, 1.) if side == "a" else ui.color(1., .82, .3)
                 with sc.Transform(transform=sc.Matrix44.get_translation_matrix(*map(float, point))):
                     with sc.Transform(look_at=sc.Transform.LookAt.CAMERA, scale_to=sc.Space.SCREEN):

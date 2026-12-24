@@ -49,6 +49,10 @@ class MoveControls:
         if self._writing or not self.app.placing:
             return
         self.keys.preview_requested = False
+        if self.dirty:
+            # The draft already owns the form. Do not rebuild other
+            # controls (and potentially shift focus) for every character.
+            return
         self.dirty = True
         self.app.measure_ui.stop_pick()
         self.app.measure_ui.pick_buttons["edit"].enabled = False
@@ -324,20 +328,21 @@ class Keyboard:
         # reading the model or restoring the previous three values.
         if not self.c.app.placing or not down or self.c.field is None or not self.focused():
             return
+        if not any(self.c.field is f.model for f in self.c.app.fields):
+            return
         if not modifiers & ui.AbstractField.FLAG_WANT_CAPTURE_KEYBOARD or modifiers & (2 | 4 | 8):
             return
         k = carb.input.KeyboardInput
         if code in (int(k.ENTER), int(k.NUMPAD_ENTER)):
-            self._enter_down = True
-            self._field_action = self.c.apply
+            if not self._enter_down:
+                self._enter_down = True
+                self._field_action = self.c.apply
         elif code == int(k.ESCAPE):
             self._field_action = self.c.discard
 
     def watch(self, _event):
         c = self.c
-        if self.preview_requested:
-            self.preview_requested = False
-            c.apply()
+        preview, self.preview_requested = self.preview_requested, False
         # A mouse grab can start before Kit transfers focus to its dock.
         # Native focus loss always cancels, including during that transfer.
         dragging = c.gizmo.dragging or c.app.overlay.dragging or c.app._editing
@@ -348,6 +353,8 @@ class Keyboard:
         if self._field_action and c.field is None:
             action, self._field_action = self._field_action, None
             action()
+        elif preview and self._field_action is None:
+            c.apply()
         held = any(not self.input.get_keyboard_value(self.keyboard, getattr(carb.input.KeyboardInput, key))
                    for key in self.held)
         if dragging:
@@ -382,6 +389,10 @@ class Keyboard:
             self._enter_down = False
         if not self.focused():
             return True
+        # A held paste shortcut must not append the clipboard repeatedly.
+        # Never filter CHAR events: repeated digits such as 2000 are valid.
+        if c.field is not None and kind == "KEY_REPEAT" and key == "V" and mods & 2:
+            return False
         if key in ("LEFT_SHIFT", "RIGHT_SHIFT"):
             self.shift = not release
             c.hints()
@@ -407,9 +418,9 @@ class Keyboard:
             return True
         if a.placing and (c.field is not None or c.dirty):
             if key in self.ENTER:
-                if first and not self._enter_down:
+                if first and not self._enter_down and self._field_action is None:
                     self._enter_down = True
-                    c.apply()
+                    self.request_preview()
                 return False
             if key == "ESCAPE":
                 if first:

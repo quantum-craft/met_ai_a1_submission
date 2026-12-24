@@ -67,7 +67,7 @@ class Workflow:
                 self.measure_labels[key].tooltip = self.demo.scenario.model.tag[i]
             else:
                 self.measure_labels[key].tooltip = ""
-            self.choose[key].text = ("Choose " if i is None else "Change ") + key.upper()
+            self.choose[key].tooltip = ("Choose " if i is None else "Change ") + key.upper() + " by name, role or ID"
         self.measure_now.enabled = self.pair_ready
         self.swap_button.enabled = self.pair_ready
         if len(self.demo.scenario.model) < 2:
@@ -79,8 +79,8 @@ class Workflow:
         elif None not in self.measure_picks.values():
             hint = "Choose two different objects in this plant."
         else:
-            hint = ("Choose A below or pick in the viewport." if self.measure_side == "a" else
-                    "Choose B, pick it, or find nearest.")
+            hint = ("Find object A or pick in the viewport." if self.measure_side == "a" else
+                    "Find object B, pick it, or find nearest.")
         self.measure_hint.text = hint
         self.tools.update_selection()
         self.paint_picks()
@@ -100,10 +100,13 @@ class Workflow:
                 point = self.view.body_center(i)
                 if self._detail and self.selected_row and self.selected_row["complete"]:
                     row = self.selected_row
-                    if row.get("regions") and self._show_overlap:
-                        point = tuple(row["regions"][self._region]["point_m"])
-                    elif row.get(f"p{side}_m") is not None:
+                    # A shared contact or overlap has one callout. The panel
+                    # already identifies both objects and their colours.
+                    if row.get("regions") and self._show_overlap or row.get("point_kind") == "contact":
+                        continue
+                    if row.get(f"p{side}_m") is not None:
                         point = tuple(row[f"p{side}_m"])
+                    tag = ""
                 marks.append((side, i, tag, point))
         if self.located_id is not None:
             i = self.located_id
@@ -118,6 +121,7 @@ class Workflow:
         self._restore_plant()
         self.measure_side = side
         self.tools.finder.collapsed = False
+        self.scroll.scroll_y = 0
         self.alert.text = self.backend_error
         self._selection_labels()
 

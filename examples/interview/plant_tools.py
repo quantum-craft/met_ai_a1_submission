@@ -21,8 +21,10 @@ class PlantTools:
         self.file = ui.CollapsableFrame("Plant file", collapsed=True, height=0)
         with self.file:
             with ui.VStack(height=0, spacing=3):
-                ui.Label("JSON path    /    Open replaces the current plant", height=18)
-                self.path = guarded_field(app, ui.StringField(height=24))
+                ui.Label("JSON path    /    Open replaces the current plant", height=0, word_wrap=True)
+                with ui.HStack(height=26, spacing=4):
+                    self.path = guarded_field(app, ui.StringField())
+                    self.paste_button = ui.Button("Paste path", width=92, clicked_fn=self.paste_path)
                 self.path.tooltip = "Paste the path to a scene file. Save copy requires an unused path."
                 with ui.HStack(height=26, spacing=4):
                     self.load = ui.Button("Open plant", clicked_fn=self.open)
@@ -67,6 +69,18 @@ class PlantTools:
         self.role_index = self.role.model.get_item_value_model()
         self.role_index.add_value_changed_fn(lambda _: self.refresh())
         self.refresh()
+
+    def paste_path(self):
+        """Replace rather than append, even on a second click."""
+        import omni.kit.clipboard
+        path = omni.kit.clipboard.paste().strip().strip('"')
+        if not path or '\n' in path or '\r' in path:
+            self.message.text = "Copy a single file path first."
+            return
+        self.path.focus_keyboard(False)
+        self.path.model.set_value(path)
+        self.pending = None
+        self.message.text = "Path replaced. Open plant loads the file."
 
     def open(self):
         a = self.app
@@ -163,7 +177,7 @@ class PlantTools:
         inspecting = a.mode == "Inspect"
         side = a.measure_side
         if measuring:
-            self.hint.text = "Filter by role or name. Locate only changes the view."
+            self.hint.text = f"Find object {side.upper()} by role or name. Locate only changes the view."
         elif inspecting:
             self.hint.text = "Browse by role or name. Use as A or B opens Measure."
         else:
