@@ -4,10 +4,12 @@ from contextlib import contextmanager
 import omni.ui as ui
 
 import presentation as p
+from inspect_results import SORTS, status as scan_state
 from plant_tools import PlantTools, guarded_field
 from floor_controls import FloorControls
 from measure_ui import MeasureUI
 from batch_measure import Batch
+from compare_ui import Comparison
 from coordinates import STEPS_UM
 
 ACTIVE = 0xFF875F18
@@ -64,7 +66,7 @@ def placement(app):
         app.frame_button = button("Focus  (F)", inputs.focus)
     app.repair_tools = strip(29)
     with app.repair_tools:
-        app.return_list = button("Review list", lambda: app.switch_mode("Inspect"))
+        app.return_list = button("Review list", lambda: app.switch_mode("Inspect", background=True))
         app.return_list.tooltip = "Discard any uncommitted preview and recheck the whole plant"
     app.offset_label = caption(color=p.CYAN, size=13)
     app.slider = ui.FloatSlider(min=0., max=1000., height=24, format="%.3f")
@@ -127,7 +129,6 @@ def measure(app):
             app.choose[side] = button("", lambda k=side: app.choose_side(k), width=96, height=26)
             app.measure_labels[side] = caption(color=tint, size=13)
             app.measure_ui.pick_button(side)
-    app.measure_ui.pick_controls()
     with strip(28):
         app.measure_now = button("Measure pair", app.measure_ids)
         app.swap_button = button("Swap", app.swap_pair, width=70)
@@ -220,12 +221,14 @@ def build(app):
         with ui.VStack(spacing=5):
             with ui.HStack(height=24):
                 app.heading = ui.Label("", style={"font_size": 15, "color": p.CYAN})
+                app.undo_button = button("Undo", lambda: app.history_step("undo"), width=55, visible=False)
+                app.redo_button = button("Redo", lambda: app.history_step("redo"), width=55, visible=False)
                 app.rev_badge = ui.Label("", width=0, style={"color": p.MUTED})
             app.tabs = {}
             with strip(34):
                 app.tabs["Edit"] = button("1  Edit", app.enter_edit)
                 app.tabs["Measure"] = button("2  Measure", lambda: app.switch_mode("Measure"))
-                app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect"))
+                app.tabs["Inspect"] = button("3  Inspect", lambda: app.switch_mode("Inspect", background=True))
             app.scenario_label = ui.Label("", height=18, word_wrap=False, elided_text=True,
                                           style={"color": p.WHITE, "font_size": 13})
             app.view_status = caption(color=p.CYAN, size=13)
@@ -243,25 +246,36 @@ def build(app):
                     with app.inspect_bar:
                         app.sample_bar = strip()
                         with app.sample_bar:
-                            button("As designed", lambda: app.open_scan("clean")).tooltip = "Reload clean example"
-                            app.inject_button = button("11 design errors", lambda: app.open_scan("injected"))
+                            button("As designed", lambda: app.open_scan("clean", background=True)).tooltip = "Reload clean example"
+                            app.inject_button = button("11 design errors", lambda: app.open_scan("injected", background=True))
                             app.inject_button.tooltip = "Reload injected example. Discards current edits."
-                        with strip(30):
-                            app.scan_all = button("Check whole plant", app.check_plant)
-                            app.scan_building = button("Equipment x building", lambda: app.check_plant("equipment_structure"))
-                    app.input_tools = ui.VStack(height=0, spacing=4)
-                    with app.input_tools:
-                        input_tools(app)
+                        with strip(44):
+                            app.scan_all = button("Check whole plant", lambda: app.check_plant(background=True))
+                            app.scan_building = button("Equipment x building", lambda: app.check_plant(
+                                "equipment_structure", background=True))
                     app.measure_ui = MeasureUI(app)
+                    app.measure_ui.edit_pick_button()
                     app.measure_bar = ui.VStack(height=0, spacing=4)
                     with app.measure_bar:
                         measure(app)
+                    app.measure_ui.pick_controls()
                     app.detail_box = strip()
                     with app.detail_box:
                         app.back_button = button("Back", app.back)
                         app.focus_button = button("Focus  (F)", app.focus)
                         app.view_caption = caption("Background", color=p.MUTED, size=13)
                     app.measure_ui.build_display(app.detail_box)
+                    app.pair_bar = strip(29)
+                    with app.pair_bar:
+                        app.prev_pair = button("Previous pair", lambda: None)
+                        app.pair_index = ui.Label("", alignment=ui.Alignment.CENTER, style={"color": p.CYAN})
+                        app.next_pair = button("Next pair", lambda: None)
+                    app.fit_pair = button("Fit whole pair", app.fit_pair_view, height=25, visible=False)
+                    app.focus_note = caption(color=p.GOLD, size=13)
+                    app.focus_note.visible = False
+                    app.input_tools = ui.VStack(height=0, spacing=4)
+                    with app.input_tools:
+                        input_tools(app)
                     app.batch = Batch(app)
                     app.pick_samples = strip()
                     with app.pick_samples:
@@ -279,13 +293,17 @@ def build(app):
                         with strip(30):
                             app.commit_button = button("Commit", app.commit)
                             app.cancel_button = button("Cancel", app.cancel)
+                    app.compare_ui = Comparison(app)
                     app.scan_result = ui.VStack(height=0)
                     with app.scan_result:
                         with card():
                             app.scan_status = headline(20)
                             app.scan_scope = caption()
                             app.scan_stats = caption(color=p.CYAN)
+                            app.scan_time = caption(color=p.WHITE, size=13)
                             app.scan_note = caption(color=p.GOLD, size=13)
+                            app.bounds_button = button("", app.show_bounds, height=26, visible=False)
+                            app.bounds_button.tooltip = "Show the affected pairs and open a row for the reason."
                     app.layout_label = caption(color=p.CYAN)
                     app.trial_bar = strip(29)
                     with app.trial_bar:
@@ -303,6 +321,11 @@ def build(app):
                                     with strip(24):
                                         for category in categories:
                                             app.filter_buttons[category] = button(category, lambda c=category: app.filter_rows(c))
+                                with strip(25):
+                                    ui.Label("Sort by", width=68)
+                                    app.sort_menu = ui.ComboBox(0, *SORTS)
+                                    app.sort_order = app.sort_menu.model.get_item_value_model()
+                                    app.sort_order.add_value_changed_fn(app.sort_results)
                         app.result_search = strip()
                         with app.result_search:
                             app.result_query = guarded_field(app, ui.StringField())
@@ -392,6 +415,7 @@ def layout(app):
     app.original_button.text = "Cancel restore" if restoring else "Original"
     app.detail_box.visible = app.detail_card.visible = app.legend_label.visible = detail
     if not detail:
+        app.pair_bar.visible = app.fit_pair.visible = app.focus_note.visible = False
         app.actions.visible = app.compare_bar.visible = app.overlap_bar.visible = False
     app.numbers_label.visible = edit
     app.plant_label.visible = scan
@@ -449,6 +473,8 @@ def paint_detail(app):
     app.note.text = data["note"]
     app.note.visible = bool(data["note"])
     app.region_bar.visible = app.region_button.enabled
+    app.fit_pair.visible = bool(row.get("regions") and app._poses)
+    app.sync_pair_bar()
     app.overlap_bar.visible = app.only_button.enabled
     repair_actions(app)
     app.compare_bar.visible = app.compare_button.enabled
@@ -466,28 +492,33 @@ def scan_summary(app, status, text, scope, stats="", note=""):
     app.scan_note.text = note
     app.scan_note.visible = bool(note)
     app.scan_stats.visible = bool(stats)
-    highlight(app.scan_all, scope.startswith("Whole plant"))
-    highlight(app.scan_building, scope.startswith("Equipment x building"))
+    app.scan_time.visible = app.bounds_button.visible = False
 
 
 def scan_report(app, label, report):
-    n = len(report["rows"])
+    n = sum(r.get("policy_verdict") == "BLOCKED" for r in report["rows"])
     pending = report["pending_count"]
     bounded = report["bounded_volume_count"]
-    status = "REVIEW" if pending or not report["complete"] else "BLOCKED" if n else "CLEAR"
+    status = scan_state(report)
     note = []
     if pending:
-        note.append(f"{pending} pending")
-    if bounded:
-        note.append(f"Volume upper bounds only: {bounded}")
+        note.append(f"{pending:,} pending. " + ("Open Review for unresolved measurements."
+                                               if len(report["rows"]) > 1 else "See Technical details."))
+    if report["asset_issues"]:
+        note.append(f"{len(report['asset_issues']):,} assets require review. See Technical details.")
     if app.demo.scenario.external:
         note.append("Policy scan. Measure checks physical overlap even within contact tolerance.")
     if n:
         note.append("Select a pair to inspect and adjust." if not app._comparison else "Select a pair to see where and how much.")
     scan_summary(app, status, f"{status}    /    {n} violation{'s' if n != 1 else ''}",
-                 f"{label}    /    {report['pose_kind']}",
+                 f"{label}    /    {report['pose_kind']}    /    REV {report['revision']}\n"
+                 "All floors, including cross-floor pairs. Visibility affects display only.",
                  f"{report['objects']:,} objects    /    {report['candidates']:,} exact queries\n"
                  f"{report['possible_pairs']:,} possible pairs", "\n".join(note))
+    if bounded:
+        app.bounds_button.visible = True
+        app.bounds_button.text = f"View volume upper bounds   ({bounded:,})"
+        app.bounds_button.style = {"Button.Label": {"color": p.GOLD}}
 
 
 def motion_summary(app, reply):

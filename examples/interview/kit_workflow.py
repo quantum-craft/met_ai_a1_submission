@@ -91,12 +91,15 @@ def check_workflow(a, update):
     frames()
     pose = a.camera_pose()
     a.open_scan("clean")
+    assert a.scans.states["all"] == "CLEAR" and a.scan_time.visible
     assert not a.rows and a.floor_controls.source_index == 4 and a.volumes.model.as_bool
     same_camera(pose)
     a.open_scan("injected")
     assert a.floor_controls.source_index == 4 and a.volumes.model.as_bool
     same_camera(pose)
     assert len(a.rows) == 12
+    from kit_inspect import check_inspect, check_external
+    check_inspect(a, update)
     multi = next(r for r in a.rows if len(r.get("regions", ())) > 1)
     for scope in ("all", "equipment_structure"):
         a.check_plant(scope)
@@ -160,7 +163,17 @@ def check_workflow(a, update):
     a.commit_restore()
     assert a.demo.revision == 1 and len(a.rows) == 11
     layout("commit")
+    from kit_measure import pointer
+    click, _, _ = pointer(frames)
+    assert a.undo_button.enabled and not a.redo_button.enabled
+    click(a.undo_button)
+    assert a.demo.revision == 2 and len(a.rows) == 12 and "BLOCKED" in a.alert.text
+    assert a.redo_button.enabled and not a.undo_button.enabled
+    click(a.redo_button)
+    assert a.demo.revision == 3 and len(a.rows) == 11 and "Path not checked" in a.alert.text
+    layout("history")
     a.open_scan("injected")
+    assert not a.undo_button.visible and not a.redo_button.visible
     assert a.demo.revision == 0 and len(a.rows) == 12
     a.switch_mode("Measure")
     assert not a.selected_row and not a.pair_ready
@@ -245,6 +258,15 @@ def check_workflow(a, update):
         assert not a.view.visible_body(top)
         a.show_outside()
         assert a.view.visible_body(top)
+
+        from kit_edit import check_edit
+        a.demo.open_plant(path)
+        a._mount(False, "Inspect")
+        a.show_outside()
+        a.check_plant()
+        check_edit(a, update)
+
+    check_external(a, update)
 
     # Only the explicit exercise offers rail presets. A result selection stays generic.
     a.open("injected", placement="Layout")

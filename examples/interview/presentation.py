@@ -61,6 +61,10 @@ def identity(r):
 
 
 def metric(r):
+    if r.get("volume_upper_m3") is not None:
+        return "Volume bound   /   " + ("Review" if not r.get("complete") else
+                                        "Gap " + display_gap(r["surface_gap_m"])
+                                        if r.get("surface_gap_m") is not None else "Unresolved")
     if not r.get("complete"):
         return "Review" if "complete" in r else "Pending"
     if r.get("overlap_m3"):
@@ -82,6 +86,12 @@ def row_text(r, model=None):
     return f"{identity(r)}\n{kind.upper()}    {metric(r)}    |    {floors}"
 
 
+def _cavity_total(r):
+    # The signed volume remains valid even if a cavity wall has no known owner.
+    return (r.get("reason") == r.get("region_issue") == "unassigned_cavity"
+            and (r.get("overlap_m3") or 0) > 0)
+
+
 def detail_text(r, index=0):
     """One row drives both the panel and the marker. No fallback box centres."""
     source = f"{r['scene_id']}  /  {r['pose_kind']}  /  rev {r['revision']}"
@@ -93,6 +103,8 @@ def detail_text(r, index=0):
     text = [identity(r), f"{roles}    |    {tag}   |   {r['policy']}   |   {r['verdict']}"]
     if not r.get("complete"):
         text.append("Review  /  " + str(r.get("reason") or "no verified measurement"))
+        if _cavity_total(r):
+            text.append(f"Total overlap    {volume(r['overlap_m3'])}    /    Regions unavailable")
     elif r.get("regions"):
         regions = r["regions"]
         part = regions[index]
@@ -115,8 +127,8 @@ def detail_text(r, index=0):
             text.append(f"Design {r['design_m']*1000:g} mm    |    Effective {req*1000:g} mm")
         if r.get("lower_m") is not None:
             text.append(f"Bounds (mm)   {r['lower_m']*1000:.11f} .. {r['upper_m']*1000:.11f}")
-        if r.get("volume_upper_m3"):
-            text.append(f"Thin overlap unresolved   <= {r['volume_upper_m3']:.3g} m3")
+        if r.get("volume_upper_m3") is not None:
+            text.append(f"Thin overlap unresolved   <= {r['volume_upper_m3']} m3")
         text += ["A (m)    " + xyz(r["pa_m"]), "B (m)    " + xyz(r["pb_m"])]
     text += [source, f"{r['volume_method'] or r['method']}  /  {r['quality']}"]
     return "\n".join(text)
@@ -186,20 +198,31 @@ def evidence_card(r, index=0):
     upper = r.get("volume_upper_m3")
     if upper is not None:
         # Formatting with a fixed number of digits could round an upper bound down.
-        card["note"] = f"Volume unresolved. Upper bound {upper} m3"
+        issue = r.get("volume_issue") or "volume_unresolved"
+        reason = ("Overlap is below the resolution of the volume calculation."
+                  if issue == "subresolution_overlap" else issue.replace("_", " ").capitalize() + ".")
+        card["note"] = f"{reason}\nUpper bound {upper} m3. Exact volume unknown."
     if not r.get("complete"):
         card["status"] = "REVIEW" if "complete" in r else "PENDING"
         reason = (r.get("reason") or "Awaiting measurement").replace("_", " ")
         card["secondary"] = reason[0].upper() + reason[1:]
+        if _cavity_total(r):
+            card.update(metric=volume(r["overlap_m3"]), metric_label="Total overlap",
+                        secondary="Individual regions unavailable",
+                        note="Could not assign a cavity to a region.")
         return card
     if card["status"] == "NOT_APPLICABLE":
-        card["note"] = "Measurement only. No applicable rule."
+        card["note"] = ("Measurement only. No applicable rule. " + card["note"]).rstrip()
     if r.get("regions"):
         regions = r["regions"]
         part = regions[index]
         kind = "reserved space" if r["quantity"] == "reserved_space" else "material"
         card.update(metric=volume(r["overlap_m3"]), metric_label=f"Total {kind} overlap",
                     secondary=f"Region {index+1} of {len(regions)}    {volume(part['overlap_m3'])}")
+    elif r.get("overlap_m3"):
+        card.update(metric=volume(r["overlap_m3"]), metric_label="Total overlap",
+                    secondary="Individual regions unavailable", location=(),
+                    note=str(r.get("region_issue") or "Region assignment unresolved").replace("_", " "))
     elif r.get("surface_gap_m") is not None:
         contact = r["point_kind"] == "contact"
         card.update(metric=display_gap(r["surface_gap_m"]),

@@ -31,23 +31,7 @@ def check_measure(a, update, shot=lambda name: None):
     batch, ui = a.batch, a.measure_ui
     model = a.demo.scenario.model
     i = next(k for k, role in enumerate(model.cls) if role == PRECISION)
-    from omni import appwindow
-    from omni.ui import Workspace
-    from carb.input import MouseEventType as Event, acquire_input_provider
-
-    def event(widget, kind, dx=0):
-        # Inject into this --no-window Kit instance only. No OS cursor calls.
-        device = appwindow.get_default_app_window().get_mouse()
-        scale = Workspace.get_dpi_scale()
-        x = scale * (widget.screen_position_x + widget.computed_width * .5 + dx)
-        y = scale * (widget.screen_position_y + widget.computed_height * .5)
-        pos = x / Workspace.get_main_window_width(), y / Workspace.get_main_window_height()
-        acquire_input_provider().buffer_mouse_event(device, kind, pos, 0, (x, y))
-        frames(4)
-
-    def click(widget):
-        for kind in (Event.MOVE, Event.LEFT_BUTTON_DOWN, Event.LEFT_BUTTON_UP):
-            event(widget, kind)
+    click, event, Event = pointer(frames)
 
     def pick(side, target):
         a.tools.select(target, "locate")
@@ -177,3 +161,25 @@ def check_measure(a, update, shot=lambda name: None):
     a.show_outside()
     frames()
     print("[measure] new controls passed", flush=True)
+
+
+def pointer(frames):
+    from omni import appwindow
+    from omni.ui import Workspace
+    from carb.input import MouseEventType as Event, acquire_input_provider
+
+    def event(widget, kind, dx=0, dy=0):
+        # Inject into this --no-window Kit instance only. No OS cursor calls.
+        device = appwindow.get_default_app_window().get_mouse()
+        scale = Workspace.get_dpi_scale()
+        x = scale * (widget.screen_position_x + widget.computed_width * .5 + dx)
+        y = scale * (widget.screen_position_y + widget.computed_height * .5 + dy)
+        pos = x / Workspace.get_main_window_width(), y / Workspace.get_main_window_height()
+        acquire_input_provider().buffer_mouse_event(device, kind, pos, 0, (x, y))
+        frames(4)
+
+    def click(widget, dx=0, dy=0):
+        for kind in (Event.MOVE, Event.LEFT_BUTTON_DOWN, Event.LEFT_BUTTON_UP):
+            event(widget, kind, dx, dy)
+
+    return click, event, Event

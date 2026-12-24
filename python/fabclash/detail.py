@@ -6,6 +6,8 @@ solid sets share, and whether every requested measurement could be completed.
 from __future__ import annotations
 
 import math
+from concurrent.futures import CancelledError
+from time import perf_counter
 
 import numpy as np
 
@@ -239,13 +241,35 @@ def detail_rows(snapshot, clashes, *, pose_kind=None, target_id=None, scope="all
     return rows
 
 
-def plant_details(snapshot, *, scope="all", equipment_classes=EQUIPMENT):
+def _until_cancelled(rows, cancelled):
+    """Interrupt a retired scan between pairs, never publishing partial coverage."""
+    for row in rows:
+        if cancelled():
+            raise CancelledError()
+        yield row
+
+
+def plant_details(snapshot, *, scope="all", equipment_classes=EQUIPMENT, timing=False, cancelled=None):
     """Completeness here means every reported policy row has a measurement.
 
     The independent audit below also inspects pairs the policy scan omits.
+    With timing=True, report wall time spent on the policy inventory and on
+    measuring its rows separately. Normal exports have no extra timing fields.
+    An optional cancellation predicate interrupts work between pairs.
     """
+    if timing:
+        start = perf_counter()
     report = _inventory(snapshot, scope, equipment_classes)
-    rows = detail_rows(snapshot, report["rows"], scope=scope)
+    if timing:
+        inventory_done = perf_counter()
+    clashes = report["rows"]
+    if cancelled is not None:
+        clashes = _until_cancelled(clashes, cancelled)
+    rows = detail_rows(snapshot, clashes, scope=scope)
+    if timing:
+        details_done = perf_counter()
+        report.update(inventory_ms=(inventory_done - start) * 1000,
+                      detail_ms=(details_done - inventory_done) * 1000)
     pending = {(r["a"], r["b"]) for r in rows if not r["complete"]}
     pending.update((a, b) for a, b in report["pending_pairs"]
                    if a in snapshot._issues or b in snapshot._issues)

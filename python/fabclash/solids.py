@@ -135,6 +135,61 @@ def _inside(part, v, t, source, guard):
                 inscribed_diameter_lb_m=2 * float(radius[idx] - guard))
 
 
+def _outer_surface(body, cutter, total):
+    """Local drawing mesh of the portion of body outside the measured overlap.
+
+    A difference also creates faces from the cutter. Exclude those cap faces
+    by source ID, or they would coincide with the red intersection again.
+    """
+    if body.original_id() == cutter.original_id():
+        raise Unresolved("display_face_provenance")
+    diff = _checked(body - cutter)
+    if not math.isclose(diff.volume() + total, body.volume(), rel_tol=1e-9, abs_tol=1e-12):
+        raise Unresolved("display_difference_volume")
+    if diff.is_empty():
+        return None
+    data = diff.to_mesh64()
+    runs, offsets = np.asarray(data.run_original_id), np.asarray(data.run_index)
+    if (len(offsets) != len(runs) + 1 or np.any(offsets % 3) or offsets[0] != 0
+            or offsets[-1] != 3 * len(data.tri_verts)
+            or not np.isin(runs, [body.original_id(), cutter.original_id()]).all()):
+        raise Unresolved("display_face_provenance")
+    keep = np.repeat(runs == body.original_id(), np.diff(offsets.astype(np.int64)) // 3)
+    if not keep.any():
+        raise Unresolved("no_exterior_faces")
+    faces = np.asarray(data.tri_verts)[keep]
+    ids, remap = np.unique(faces.ravel(), return_inverse=True)
+    vertices = np.asarray(data.vert_properties)[ids, :3]
+    if not np.isfinite(vertices).all():
+        raise Unresolved("invalid_display_vertex")
+    return dict(vertices_m=vertices.tolist(), triangles=remap.reshape(-1, 3).tolist())
+
+
+def _drawing(result, regions, u, v, x, y):
+    # A contiguous range of faces per sorted shell is also an unambiguous
+    # USD material subset. No spatial tests or guessed shell ownership.
+    if len(regions) == 1:
+        result["intersection_mesh"] = regions[0]["mesh"]
+    else:
+        vertices, faces = [], []
+        for region in regions:
+            mesh = region["mesh"]
+            faces.extend((np.asarray(mesh["triangles"]) + len(vertices)).tolist())
+            vertices.extend(mesh["vertices_m"])
+        result["intersection_mesh"] = dict(vertices_m=vertices, triangles=faces)
+    try:
+        # Give repeated instances of the same asset distinct provenance.
+        # Both output surfaces use their own instance's local coordinates.
+        total = result["overlap_m3"]
+        result["pair_surfaces"] = dict(
+            a=_outer_surface(u.as_original(), v.transform(_relative(x, y)).as_original(), total),
+            b=_outer_surface(v.as_original(), u.transform(_relative(y, x)).as_original(), total))
+    except (AttributeError, TypeError, ValueError, RuntimeError, IndexError, OverflowError):
+        # This optional display optimization must never revise the result.
+        # Revert to the two unmodified inputs when provenance is unavailable.
+        result["display_issue"] = "original_surfaces"
+
+
 def intersection(snapshot, a, b, *, include_mesh=False):
     """Return a measured positive intersection or a successful empty result.
 
@@ -170,11 +225,9 @@ def intersection(snapshot, a, b, *, include_mesh=False):
     total = _positive(hit)
     if total > min(u.volume(), v.volume()) * (1 + 1e-9):
         raise Unresolved("intersection_bounds")
-    vertices, faces = _mesh(hit)
+    vertices, _ = _mesh(hit)
     world = _world(vertices, x)
     result = dict(overlap_m3=total, regions=[], **_bounds(world))
-    if include_mesh:
-        result["intersection_mesh"] = dict(vertices_m=world.tolist(), triangles=faces.tolist())
     regions = []
     parts = hit.decompose()
     # Decomposition separates shells, including inner (negative) cavity walls.
@@ -188,14 +241,19 @@ def intersection(snapshot, a, b, *, include_mesh=False):
         part = native.Mesh(vv, tt)
         if not part.closed:
             raise Unresolved("open_boolean_region")
-        regions.append(dict(overlap_m3=size, **_bounds(_world(vv, x)),
-                            **_inside(part, vv, tt, source, guard)))
+        xyz = _world(vv, x)
+        region = dict(overlap_m3=size, **_bounds(xyz), **_inside(part, vv, tt, source, guard))
+        if include_mesh:
+            region["mesh"] = dict(vertices_m=xyz.tolist(), triangles=tt.tolist())
+        regions.append(region)
     if not regions or not math.isclose(math.fsum(r["overlap_m3"] for r in regions),
                                        total, rel_tol=1e-9, abs_tol=1e-12):
         raise Unresolved("region_volume_mismatch")
     regions.sort(key=lambda r: (-r["overlap_m3"], r["point_m"]))
     for i, row in enumerate(regions):
         row["region_id"] = i
+    if include_mesh:
+        _drawing(result, regions, u, v, x, y)
     result.update(regions=regions, point_kind="interior", point_m=regions[0]["point_m"],
                   inscribed_diameter_lb_m=regions[0]["inscribed_diameter_lb_m"])
     return result

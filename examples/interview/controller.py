@@ -26,6 +26,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from numbers import Real
+from operator import index
 from pathlib import Path
 
 import numpy as np
@@ -367,6 +368,14 @@ class Demo:
     def revision(self) -> int:
         return self.scenario.editor.revision
 
+    @property
+    def can_undo(self) -> bool:
+        return self.scenario is not None and self.scenario.editor.can_undo
+
+    @property
+    def can_redo(self) -> bool:
+        return self.scenario is not None and self.scenario.editor.can_redo
+
     def is_current(self, reply: Reply) -> bool:
         """False once the scenario was reopened or the revision moved on after the reply."""
         return (
@@ -562,6 +571,39 @@ class Demo:
     def commit_layout_xyz(self, xyz, revision: int | None = None, *, epoch: int | None = None) -> Reply:
         """Write a placement only. No transport path or stopping point is implied."""
         return self._submit("layout commit", xyz, revision, epoch)
+
+    def undo(self, revision: int | None = None, *, epoch: int | None = None) -> dict:
+        """Revisit the previous plant design, regardless of the current selection."""
+        return self._history(revision, epoch, forward=False)
+
+    def redo(self, revision: int | None = None, *, epoch: int | None = None) -> dict:
+        """Reapply an undone design without granting move permission."""
+        return self._history(revision, epoch, forward=True)
+
+    def _history(self, revision, epoch, *, forward):
+        sc = self.scenario
+        if revision is None and epoch is None:
+            revision, epoch = self.revision, self.epoch
+        if (revision is None or epoch is None or isinstance(epoch, (bool, np.bool_))
+                or index(epoch) != self.epoch):
+            return dict(status="STALE", revision=self.revision, path_checked=False)
+        command = sc.editor.redo if forward else sc.editor.undo
+        result = command(revision)
+        if result["status"] == "ACCEPTED":
+            # The history step can affect objects outside the selected assembly.
+            # The editor already ran the full scan, including any restored clashes.
+            sc.reference = sc.editor.snapshot()
+            if not sc.home.keys().isdisjoint(result["ids"]):
+                # Retain the user's offset origin for rigid translations. A design
+                # restoration can also change the anchor relative to its root.
+                current = {i: self.pose(i) for i in sc.home}
+                first = sc.subject[0]
+                delta = current[first][:3, 3] - sc.home[first][:3, 3]
+                if any(not np.array_equal(pose[:3, :3], sc.home[i][:3, :3]) or
+                       not np.allclose(pose[:3, 3] - sc.home[i][:3, 3], delta, atol=1e-12, rtol=0.)
+                       for i, pose in current.items()):
+                    sc.home = current
+        return result
 
     def _submit(self, command, xyz, revision, epoch):
         xyz = xyz_mm(xyz)

@@ -49,6 +49,10 @@ class MoveControls:
         if self._writing or not self.app.placing:
             return
         self.dirty = True
+        self.app.measure_ui.stop_pick()
+        self.app.measure_ui.pick_buttons["edit"].enabled = False
+        self.app.compare_ui.sync()
+        self.app.sync_history()
         self.app.commit_button.enabled = False
         self.app.end_button.enabled = False
         self.app.cancel_button.enabled = True
@@ -89,6 +93,7 @@ class MoveControls:
         self.warn(self.app.backend_error)
         self.app.commit_button.enabled = self.app._can_commit()
         self.app.cancel_button.enabled = bool(self.app.reply)
+        self.app.refresh_view()
 
     def switch_units(self):
         if self.dirty:
@@ -98,7 +103,7 @@ class MoveControls:
         self.fields_from_target()
 
     def apply(self):
-        if not self.app.placing or self.busy:
+        if not self.app.placing or self.busy or self.app.compare_ui.side:
             return
         try:
             self.coords.parse([f.model.as_string for f in self.app.fields], self.world)
@@ -171,7 +176,8 @@ class MoveControls:
 
     def paint(self):
         a = self.app
-        active = a.placing and not a._detail and a.located_id is None and bool(a.demo.scenario.subject)
+        active = (a.placing and not a._detail and a.located_id is None and bool(a.demo.scenario.subject)
+                  and not a.compare_ui.side and not a.measure_ui.side)
         a.overlay.rail_visible(active and not self.handles and not self.dirty)
         if not active:
             self.gizmo.clear()
@@ -184,7 +190,7 @@ class MoveControls:
 
     def select(self):
         a = self.app
-        if not a.placing or self.busy:
+        if not a.placing or self.busy or a.compare_ui.side or a.measure_ui.side:
             return
         a._leave_detail(restore=True)
         self.handles = True
@@ -220,6 +226,7 @@ class MoveControls:
     def begin(self, axis):
         if (self.dirty or self.keys.held or self.app._editing or self.app.overlay.dragging
                 or not self.handles or not self.app.placing or self.app._detail
+                or self.app.compare_ui.side or self.app.measure_ui.side
                 or (self.coords.lock and self.coords.lock != axis)):
             return False
         self.axis = axis
@@ -376,7 +383,13 @@ class Keyboard:
                     a._settle()
                 return False
             return True
-        if mods & (2 | 4 | 8):  # Leave Ctrl, Alt and Super shortcuts to Kit.
+        # Native text editing retains its own Ctrl+Z/Y. Never auto-repeat a history step.
+        if (c.field is None and (mods & 15) in (2, 3) and key in ("Z", "Y")
+                and (a.demo.can_undo or a.demo.can_redo)):
+            if first:
+                a.history_step("redo" if key == "Y" or mods & 1 else "undo")
+            return False
+        if mods & (2 | 4 | 8):  # Leave other Ctrl, Alt and Super shortcuts to Kit.
             return True
         if c.field is not None and (not a.placing or all(c.field is not f.model for f in a.fields)):
             return True
@@ -395,6 +408,12 @@ class Keyboard:
             if first:
                 a.measure_ui.stop_pick()
             return False
+        if a.measure_ui.side == "edit":
+            return True
+        if a.compare_ui.side:
+            if first and key == "ESCAPE":
+                a.compare_ui.reset()
+            return key != "ESCAPE" and key not in self.ENTER
         if a.located_id is not None:
             if first and key == "ESCAPE":
                 a.return_from_locator()

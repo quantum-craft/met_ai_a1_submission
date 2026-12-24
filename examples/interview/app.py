@@ -115,14 +115,16 @@ import usd_view  # noqa: E402
 from fabclash import fab  # noqa: E402
 import fabclash as fc  # noqa: E402
 import panel  # noqa: E402
-import catalog  # noqa: E402
 import presentation as present  # noqa: E402
-from framing import gap_frame  # noqa: E402
+from framing import gap_frame, region_frame  # noqa: E402
 import inspection  # noqa: E402
 import repairs  # noqa: E402
 import motion  # noqa: E402
 from move_controls import MoveControls  # noqa: E402
-from workflow import Workflow, building_key  # noqa: E402
+from workflow import Workflow, building_key
+from inspect_results import Results, SCOPE_NAMES
+from scan_panel import ScanPanel
+from edit_workflow import EditWorkflow  # noqa: E402
 from kit_backend import load_backend  # noqa: E402
 
 # What the panel offers per scenario.  Offsets are millimetres from the home pose.
@@ -157,7 +159,7 @@ def log(*parts):
     print("[app]", *parts, flush=True)
 
 
-class App(Workflow):
+class App(Workflow, EditWorkflow):
     def __init__(self):
         t0 = time.perf_counter()
         self.demo = ctl.Demo(args.size, keep_geometry=True, plant=args.plant)
@@ -195,7 +197,8 @@ class App(Workflow):
         self._last_edit = "Move"
         self._last_pages = {}
         self.rows = []
-        self._rows_token = None
+        self._rows_token = self._return_row = self._pair_token = None
+        self._sync_order = False
         self.init_workflow()
         self._scope = "all"
         self.frame = None
@@ -208,6 +211,7 @@ class App(Workflow):
             log(self.backend_error)
         self.inputs = MoveControls(self)
         panel.build(self)
+        self.scans = ScanPanel(self)
         if args.plant:
             self._mount(False, "Inspect")
         else:
@@ -228,6 +232,7 @@ class App(Workflow):
         return self.mode in ("Move", "Layout")
 
     def _capture(self, mode=None):
+        self.scans.invalidate(reload=mode is not None)
         self.inspector = inspection.Inspector(self.demo)
         self.motion = motion.Motion(self.demo, self.inspector.snapshot, layout=(mode or self.mode) == "Layout")
         self.frame = None
@@ -267,7 +272,8 @@ class App(Workflow):
         sc = self.demo.scenario
         name = sc.name
         key = building_key(self.demo)
-        self.measure_ui.reset()
+        self.compare_ui.reset()
+        self.measure_ui.reset(keep_edit=reselect)
         self.batch.invalidate()
         keep_view = (not reselect and not self._column and key is not None
                      and key == self._building and mode == "Inspect" and not self.placing)
@@ -358,10 +364,13 @@ class App(Workflow):
             self.show_outside()
 
     def _mode(self, name):
+        if self.mode == "Inspect" and name != "Inspect":
+            self.scans.leave()
         self.measure_ui.stop_pick()
-        if name != "Measure" and self.mode == "Measure":
-            self.view.clear_background()
+        if self.mode == "Measure" and name != "Measure":
             self.batch.invalidate()
+        if self.mode != name and (self.mode == "Measure" or self.placing):
+            self.view.clear_background()
         sc = self.demo.scenario
         self.view.editing_subject(name in ("Move", "Layout"))
         panel.mode(self, name)
@@ -412,9 +421,9 @@ class App(Workflow):
         panel.scan_summary(self, "READY", "READY", "Choose a scope to run a check.")
         panel.layout(self)
 
-    def open_scan(self, name):
+    def open_scan(self, name, *, background=False):
         self.open(name)
-        self.check_plant()
+        self.check_plant(background=background)
 
     def enter_edit(self):
         if self.placing:
@@ -432,12 +441,25 @@ class App(Workflow):
             else:
                 self.alert.text = "This pair is fixed. Go Back to find another object."
             return
+        if self.located_id is not None:
+            self.edit_body(self.located_id)
+            return
+        if self.mode == "Measure" and not self._column:
+            choices = [i for i in self.measure_picks.values() if i is not None
+                       and 0 <= i < len(self.demo.scenario.model) and repairs.choice(self.demo, i).kind == "move"]
+            if len(choices) == 1:
+                self.edit_body(choices[0])
+                return
+            if choices:
+                self.tools.finder.collapsed = False
+                self.alert.text = "Measure the pair, then choose Edit A or Edit B."
+                return
         if not self.demo.scenario.subject:
             self.switch_mode("Pick")
         else:
             self.switch_mode(self._last_edit)
 
-    def switch_mode(self, name):
+    def switch_mode(self, name, *, background=False):
         if name == self.mode:
             return
         self._restore_plant()
@@ -447,7 +469,7 @@ class App(Workflow):
         self.tools.finder.collapsed = name != "Pick" and not (name == "Measure" and not self.pair_ready)
         self._mode(name)
         if name == "Inspect":
-            self.check_plant()
+            self.check_plant(background=background)
         elif name == "Measure" and self.pair_ready:
             self.measure_ids()
 
@@ -476,6 +498,7 @@ class App(Workflow):
         if not self._detail:
             return
         self._detail = False
+        self._pair_token = None
         self.measure_ui.stop_pick()
         self.selected_row = self._poses = None
         self.compare_button.enabled = False
@@ -502,7 +525,40 @@ class App(Workflow):
             self._restore_plant()
             self.tools.finder.collapsed = self.pair_ready
         else:
+            current = self.results.position(self.selected_row) if self.pair_bar.visible else None
             self._leave_detail(restore=True)
+            if current is not None:
+                k, page = self.results.at(current)
+                if page != self.page_no:
+                    self.go_page(page)
+                outer, inner, old_page = self._list_scroll
+                self._return_row = (k, outer, inner if old_page == page else 0, 0)
+                for i, button in self.visible_buttons.items():
+                    button.style = {
+                        "Button": {"background_color": panel.ACTIVE if i == k else panel.IDLE},
+                        "Button.Label": {"alignment": ui.Alignment.LEFT, "font_size": 13}}
+
+    def restore_row_scroll(self):
+        """Wait for Kit to lay out both nested scroll panes after returning from a pair."""
+        k, outer, inner, step = self._return_row
+        button = self.visible_buttons.get(k)
+        if self._detail or not button or not self.list_box.visible:
+            self._return_row = None
+            return
+        if step == 1:
+            self.scroll.scroll_y = outer
+            self.rows_frame.scroll_y = inner
+        elif step in (3, 5, 7):
+            # Finish the nested list first. A last row can be fractionally
+            # clipped by DPI rounding even at scroll_y_max.
+            pane = self.rows_frame if step == 3 else self.scroll
+            y = button.screen_position_y - pane.screen_position_y
+            overflow = y + button.computed_height - pane.computed_height
+            if y < 0 or overflow > 0:
+                delta = y - 2 if y < 0 else overflow + 2
+                pane.scroll_y = max(0., min(pane.scroll_y + delta, pane.scroll_y_max))
+        self.window.frame.invalidate_raster()
+        self._return_row = (k, outer, inner, step+1) if step < 8 else None
 
     def frame_plant(self, ids=None, **kwargs):
         w, h = self.viewport.resolution
@@ -587,32 +643,37 @@ class App(Workflow):
         state.set_target_world(Gf.Vec3d(*map(float, target)), True)
 
     # ------------------------------------------------------------------ whole plant
-    def check_plant(self, scope="all"):
-        self._leave_detail(restore=True)
-        self._scope = scope
+    def check_plant(self, scope="all", *, background=False):
         alt = self._comparison
-        if alt:
-            report = alt["report" if scope == "all" else "structure_report"]
-            snapshot = alt["snapshot"]
-        else:
-            report, snapshot = self.inspector.scan(scope), self.inspector.snapshot
+        if not alt:
+            self.scans.start(scope, background)
+        elif "pipe" not in alt:
+            self._leave_detail(restore=True)
+            self._scope = scope
+            self.scans.leave()
+            self.publish_scan(scope, alt["report" if scope == "all" else "structure_report"], alt["snapshot"])
+
+    def publish_scan(self, scope, report, snapshot):
+        alt = self._comparison
         self._report = report
-        label = "Whole plant" if scope == "all" else "Equipment x building"
+        label = SCOPE_NAMES[scope]
         summary = (f"{report['objects']:,} objects, {self.demo.scenario.model.summary()['world_triangles']:,} triangles"
                    if scope == "all" else f"{report['objects']:,} objects")
         self.plant_label.text = (
             f"{label}    /    {report['pose_kind']}\n{summary}\n"
             f"{report['possible_pairs']:,} possible pairs\n"
             f"{report['candidates']:,} of them reached the exact query\n"
-            f"{len(report['rows'])} violations    |    {report['pending_count']} pending    |    "
+            f"{len(report['rows'])} reported pairs    |    {report['pending_count']} pending    |    "
             f"{report['bounded_volume_count']} volume bounds\n"
             f"Policy rows    /    {'complete' if report['complete'] else 'REVIEW'}"
         )
+        if report["asset_issues"]:
+            self.plant_label.text += "\n" + str(report["asset_issues"])[:1024]
         panel.scan_report(self, label, report)
-        self._list_rows(report["rows"], snapshot, label, remember=not alt and self.demo.scenario.external)
+        self._list_rows(report["rows"], snapshot, label, remember=not alt)
         panel.layout(self)
         self.original_button.enabled = bool(alt)
-        log("plant check", scope, len(self.rows), "violations", report["complete"])
+        log("plant check", scope, len(self.rows), "reported pairs", report["complete"])
 
     def repair_choices(self):
         if self._comparison or self._column or not self._detail:
@@ -640,14 +701,17 @@ class App(Workflow):
         eye = self._outside_pair(row, side)
         self.edit_body(pick.body, layout=True, row=row if self.mode == "Inspect" else None, eye=eye)
 
-    def edit_body(self, body, *, layout=False, row=None, eye=None):
-        if self.inputs.busy or self.inputs.dirty:
+    def edit_body(self, body, *, layout=None, row=None, eye=None):
+        if layout is None:
+            layout = self.mode == "Layout"
+        if self.inputs.busy or self.inputs.dirty or self.frame or self._comparison:
             self.alert.text = "Finish or cancel the current draft first."
             return
         pick = repairs.choice(self.demo, body)
         if pick.kind != "move":
             self.alert.text = pick.note
             return
+        self.measure_ui.stop_pick()
         self._restore_plant()
         self.cancel()
         if row is None:
@@ -668,6 +732,7 @@ class App(Workflow):
             self.alert.text = f"REVIEW    /    {error}"
             return
         self._leave_detail(restore=True)
+        self.scans.leave()
         self._comparison = alt
         self.cuda_button.enabled = False
         self.original_button.enabled = True
@@ -679,7 +744,7 @@ class App(Workflow):
             return
         shift = (alt["poses"][body][:3, 3] - self.demo.pose(body)[:3, 3]) * ctl.MM
         self.layout_label.text = (
-            f"PREVIEW    /    Restore {len(alt['poses'])} pipe parts    /    Path not checked\n"
+            f"PREVIEW   /   Reference design   /   {len(alt['poses'])} pipe parts   /   Path not checked\n"
             f"#{body}    XYZ offset (mm)    " + " / ".join(f"{v:.3f}" for v in shift)
             + f"\nWhole plant    {alt['before_count']} -> {alt['after_count']} violations")
 
@@ -698,7 +763,7 @@ class App(Workflow):
         self._mode("Inspect")
         self._show(None)
         self.check_plant(self._scope)
-        self.alert.text = (f"Restored pipe run #{alt['pipe']}    /    REV {self.demo.revision}"
+        self.alert.text = (f"Restored {len(members)} parts of run #{alt['pipe']}    /    REV {self.demo.revision}"
                            f"    /    {alt['before_count']} -> {len(self.rows)} violations")
         log("assembly restored", self.alert.text)
 
@@ -746,6 +811,7 @@ class App(Workflow):
         if self._comparison:
             return
         self._leave_detail(restore=True)
+        self.scans.leave()
         self._scope = "all"
         self._list_rows([])
         c = self.demo.compare_cuda()
@@ -777,12 +843,18 @@ class App(Workflow):
         # An empty zero-height auto-sized stack can consume the scroll pane in Kit.
         self.list_box.visible = bool(rows) and not self._detail and not self.inputs.dirty
         self._remember_page = remember
-        category, search, number = self._last_pages.get(self._scope, ("All", "", 1)) if remember else ("All", "", 1)
-        if len(rows) <= 1:
-            category, search, number = "All", "", 1
+        self._return_row = self._pair_token = None
+        saved = self._last_pages.get(self._scope) if remember and len(rows) > 1 else None
+        category, search, number, order = saved or ("All", "", 1, 0)
         self.result_query.model.set_value(search)
         self.result_search.visible = snapshot is not None and len(rows) > 1
+        self._sync_order = True
+        try:
+            self.sort_order.set_value(order)
+        finally:
+            self._sync_order = False
         self._category = category
+        self.results = Results(rows, self.demo.scenario.model, category, search, order)
         self.go_page(number)
         if rows and not self.visible_buttons:
             self.reset_filter()
@@ -794,25 +866,41 @@ class App(Workflow):
     def find_results(self):
         self.filter_rows(self._category)
 
-    def filter_rows(self, category):
+    def show_bounds(self):
+        if self._category == "Bounds":
+            self.reset_filter()
+        else:
+            self.result_query.model.set_value("")
+            self.filter_rows("Bounds")
+
+    def sort_results(self, model):
+        if not self._sync_order and hasattr(self, "results") and self.results.order != model.as_int:
+            self.filter_rows(self._category, self.results.query)
+
+    def filter_rows(self, category, query=None):
+        if query is None:
+            query = self.result_query.model.as_string
         self._category = category
+        self.results = Results(self.rows, self.demo.scenario.model, category, query, self.sort_order.as_int)
         self.go_page(1)
 
     def go_page(self, number):
         category = self._category
         rows, snapshot = self.rows, self._rows_snapshot
-        indices = present.visible_rows(rows, category)
-        indices = catalog.matching_rows(rows, indices, self.demo.scenario.model, self.result_query.model.as_string)
-        result = catalog.page(indices, number)
+        self._return_row = None
+        indices = self.results.indices
+        result = self.results.page(number)
         self.page_no = result.number
         if self._remember_page:
-            self._last_pages[self._scope] = (category, self.result_query.model.as_string, self.page_no)
+            self._last_pages[self._scope] = (category, self.results.query, self.page_no, self.results.order)
+        if self.bounds_button.visible and rows and self._report:
+            self.bounds_button.text = ("Back to all results" if category == "Bounds" else
+                                       f"View volume upper bounds   ({self._report['bounded_volume_count']:,})")
         self.page_field.model.set_value(self.page_no)
         self.pager.visible = result.pages > 1
         self.prev_page.enabled = self.page_no > 1
         self.next_page.enabled = self.page_no < result.pages
-        if self.selected_row and not any(present.row_key(rows[i]) == present.row_key(self.selected_row)
-                                         for i in indices):
+        if self.selected_row and self.results.position(self.selected_row) is None:
             self._leave_detail(restore=True)
         self.rows_title.text = (f"{self._list_label}   /   {category}   /   {len(indices)} of {len(rows)} pairs"
                                 if self._list_label else "")
@@ -851,9 +939,42 @@ class App(Workflow):
         row = self.rows[k]
         if key is not None and key != present.row_key(row):
             return
+        if self.mode == "Inspect" and self.results.position(row) is None:
+            return
         self._inspect(self._rows_snapshot, row)
         if close:
             self.focus()
+
+    def sync_pair_bar(self):
+        self._pair_token = None
+        r = self.selected_row
+        pos = (self.results.position(r) if self.mode == "Inspect" and not self._column
+               and self._rows_snapshot is not None and not (self._comparison and "pipe" in self._comparison)
+               else None)
+        self.pair_bar.visible = pos is not None
+        if pos is None:
+            return
+        total = len(self.results.indices)
+        self.pair_index.text = f"Pair {pos+1:,} / {total:,}"
+        self.pair_index.tooltip = f"{self._list_label}   /   {self._category}   /   {self.results.query}"
+        token = self._pair_token = object()
+        for widget, delta in ((self.prev_pair, -1), (self.next_pair, 1)):
+            widget.enabled = 0 <= pos + delta < total
+            widget.set_clicked_fn(lambda d=delta: self.step_pair(d, token))
+
+    def step_pair(self, delta, token=None):
+        if (self._pair_token is None or (token is not None and token is not self._pair_token)
+                or not self._detail or self.mode != "Inspect" or delta not in (-1, 1)
+                or not self._rows_snapshot.is_current(self.demo.scenario.editor)):
+            return
+        pos = self.results.position(self.selected_row)
+        step = self.results.at(pos + delta) if pos is not None else None
+        if step is None:
+            return
+        k, page = step
+        if page != self.page_no:
+            self.go_page(page)
+        self.show_row(k, self._rows_token, present.row_key(self.rows[k]))
 
     def _inspect(self, sn, row):
         source = sn.context()
@@ -866,8 +987,12 @@ class App(Workflow):
                     not self._comparison or sn is not self._comparison["snapshot"]):
                 return
         self.return_from_locator()
+        self._return_row = None
+        self.focus_note.visible = False
         if not self._detail:
             self._return_camera = self.camera_pose()
+            if self.mode == "Inspect":
+                self._list_scroll = (self.scroll.scroll_y, self.rows_frame.scroll_y, self.page_no)
         self.technical.collapsed = True
         self.overlay.clear()
         self.overlay.rail_visible(False)
@@ -887,11 +1012,6 @@ class App(Workflow):
             self.alert.text = f"REVIEW    /    {exc}"
             return
         self.alert.text = self.backend_error
-        if self.selected_row.get("intersection_mesh"):
-            # A thin slice inside a slab may be completely occluded, even with
-            # transparent shells. Allow restoring both sources with Show pair.
-            size = self.selected_row["region_size_m"]
-            self._only = min(size) < .02 * max(size)
         if not self._column and source["pose_kind"] == "committed" and self.mode == "Inspect":
             self._set_pair(row["a"], row["b"])
         self._paint_selection()
@@ -902,7 +1022,7 @@ class App(Workflow):
         if r is None:
             return
         has_mesh = bool(r.get("intersection_mesh") and r["complete"])
-        self.view.inspection(self._poses, r, show=self._show_overlap, only=self._only)
+        self.view.inspection(self._poses, r, show=self._show_overlap, only=self._only, region=self._region)
         self.focus_button.enabled = present.camera_for(r) is not None
         self.only_button.text = "Show pair" if self._only else "Overlap only"
         self.show_button.text = "Hide overlap" if self._show_overlap else "Show overlap"
@@ -918,10 +1038,14 @@ class App(Workflow):
         if not r["complete"]:
             self.legend_label.text = "REVIEW   /   No verified marker"
             return
-        if has_mesh:
+        if has_mesh and r["regions"]:
             part = r["regions"][self._region]
             if self._show_overlap:
-                self.legend_label.text += "   /   Red overlap   /   White interior point"
+                self.legend_label.text += ("   /   Bright red active   /   Dark red others" if len(r["regions"]) > 1
+                                           else "   /   Red overlap") + "   /   White interior point"
+                if not self._only:
+                    self.legend_label.text += ("\nTry Overlap only to see the intersection separately."
+                                               if r.get("display_issue") else "\nHide overlap to see full A and B.")
                 self.overlay.marker(part["point_m"], f"Region {self._region+1}/{len(r['regions'])}   "
                                     f"{present.volume(part['overlap_m3'])}")
         elif r.get("pa_m") is not None and r.get("surface_gap_m") is not None:
@@ -946,10 +1070,39 @@ class App(Workflow):
             return None
         return np.array([1.9 * dx - 1.1 * dy, 1.9 * dy + 1.1 * dx, 1.4 * length]) / length
 
+    def _aim_pair(self, eye, target, focal=None):
+        self._camera(eye, target, focal=focal)
+        # Stacked transparent floors can still hide the subject. Only reveal
+        # on explicit framing or a new selection, never on an opacity change.
+        if self.view.background_mode == "ghost" and not self._only:
+            if self.view.reveal is not None:
+                self.view.reveal_pair(eye, self._poses)
+            if self.view.blockers(eye, target):
+                self.view.reveal_pair(eye, self._poses)
+            self.refresh_view()
+
+    def fit_pair_view(self):
+        if self._detail and self._poses:
+            self.focus_note.visible = False
+            self._aim_pair(*self.frame_plant(poses=self._poses))
+
     def focus(self, close=True):
         r = self.selected_row
         if not r:
             return
+        self.focus_note.visible = False
+        if r.get("regions") and r.get("intersection_mesh"):
+            width, height = self.viewport.resolution
+            frame = region_frame(self.view.model, self._poses, r, self._region,
+                                 aspect=width/max(1, height), fov_ratio=self._aperture/self._focal,
+                                 previous=self.camera_pose()[0], close=close, view=self.view, only=self._only)
+            if frame is not None:
+                eye, target, zoom, obscured = frame
+                self._aim_pair(eye, target, focal=self._focal * zoom)
+                if obscured and not self._only and self._show_overlap:
+                    self.focus_note.text = "View partly obstructed. Try Overlap only."
+                    self.focus_note.visible = True
+                return
         if (self.mode == "Measure" and r.get("complete") and r.get("surface_gap_m")
                 and r.get("pa_m") is not None and r.get("pb_m") is not None and not r.get("regions")):
             width, height = self.viewport.resolution
@@ -997,10 +1150,12 @@ class App(Workflow):
         self.measure_ui.set_mode("context" if self._isolate else "isolate")
 
     def toggle_intersection(self):
+        self.focus_note.visible = False
         self._only, self._show_overlap = False, not self._show_overlap
         self._paint_selection()
 
     def intersection_only(self):
+        self.focus_note.visible = False
         self._only, self._show_overlap = not self._only, True
         self._paint_selection()
 
@@ -1124,8 +1279,12 @@ class App(Workflow):
         self.preview_target()
 
     def preview_target(self):
-        if not self.placing:
+        if not self.placing or self.compare_ui.side:
             return
+        if self.measure_ui.side:
+            self.measure_ui.stop_pick()
+        if self.compare_ui.result is not None or self.compare_ui.info.text:
+            self.compare_ui.reset()
         self._leave_detail(restore=True)
         self.commit_button.enabled = False
         self.plant_label.text = ""
@@ -1141,6 +1300,9 @@ class App(Workflow):
         rows = self.frame["affected"]
         self._list_rows(rows, label=f"Pending   /   {self.frame['target_id']}")
         self._end_summary("Pending release")
+        self.compare_ui.sync()
+        self.measure_ui.pick_buttons["edit"].enabled = False
+        self.sync_history()
 
     def _end_summary(self, state):
         f = self.frame
@@ -1177,9 +1339,10 @@ class App(Workflow):
         self._list_rows(rows, sn, f"End pose   /   {tid}")
         self._end_summary("Measured" if all(r["complete"] for r in rows) else "Review details")
         self.commit_button.enabled = self._can_commit()
+        self.compare_ui.sync()
 
     def _can_commit(self):
-        return bool(self.placing and self.frame and not self.inputs.busy
+        return bool(self.placing and self.frame and not self.inputs.busy and not self.compare_ui.side
                     and self.motion.layout == (self.mode == "Layout")
                     and not self.inputs.dirty and self.motion.can_commit_xyz(
                         self.inputs.coords.mm, self.frame["target_id"]))
@@ -1189,6 +1352,8 @@ class App(Workflow):
         self._settle()
 
     def cancel(self):
+        self.compare_ui.reset()
+        self.measure_ui.stop_pick()
         self.overlay.cancel_drag()
         if args.selftest and self._editing:
             log("slider interrupted", self.inputs.keys.focused())
@@ -1207,6 +1372,7 @@ class App(Workflow):
             self.commit_button.enabled = False
             return
         self._leave_detail(restore=True)
+        self.compare_ui.reset()
         self.commit_button.enabled = False
         xyz = self.inputs.coords.mm
         reply = self.motion.commit_xyz(xyz, self.frame["target_id"])
@@ -1308,6 +1474,10 @@ class App(Workflow):
         if reply.violations is not None:
             numbers += f". Violations in the plant now: {reply.violations}"
         self.numbers_label.text = numbers
+        self._paint_reply(reply, xyz)
+
+    def _paint_reply(self, reply, xyz):
+        demo = self.demo
         limit = reply.limit
         if limit is None:
             self.pair_label.text = ""
@@ -1439,6 +1609,11 @@ class App(Workflow):
             frames(2)
             drive(emulate_mouse(MouseEventType.LEFT_BUTTON_UP))
             frames(5)
+            deadline = time.perf_counter() + 90
+            while "CHECKING" in self.scans.states.values():
+                if time.perf_counter() > deadline:
+                    raise TimeoutError("Inspect check did not finish")
+                frames(1)
 
         frames(60)
         from kit_plants import plant_checks
@@ -1940,6 +2115,7 @@ def main():
             app.batch.step()
             kit.update()
     finally:
+        app.scans.close()
         app.inputs.keys.close()
         app.measure_ui.picker.close()
         app.view.clear_background()

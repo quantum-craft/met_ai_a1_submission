@@ -53,6 +53,11 @@ class Motion:
     def target_id(self):
         return self._target_id
 
+    @property
+    def settled(self):
+        """Whether the current target already has a detached endpoint and measured rows."""
+        return self._settled is not None and self.is_current(self._target_id)
+
     def is_current(self, target_id):
         return (target_id is not None and self._target_id == target_id
                 and self.demo.is_current(self._reply)

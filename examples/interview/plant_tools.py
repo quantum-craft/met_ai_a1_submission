@@ -147,7 +147,8 @@ class PlantTools:
                 name = f"{model.tag[i]}  /  {CLASS_NAMES[model.cls[i]]}  /  {level}  /  #{i}"
                 self.labels[i] = ui.Label("", height=0, word_wrap=True), name
                 with ui.HStack(height=23, spacing=3):
-                    edit = ui.Button("Edit" if pick.kind == "move" else "Fixed",
+                    title = {"move": "Edit", "restore": "Use Inspect", "fixed": "Fixed"}[pick.kind]
+                    edit = ui.Button(title,
                                      enabled=pick.kind == "move", clicked_fn=action(i, "edit"))
                     edit.tooltip = pick.note or "Translate this object"
                     self.buttons[i] = (edit, ui.Button("Use as A", clicked_fn=action(i, "a")),
@@ -166,7 +167,7 @@ class PlantTools:
         elif inspecting:
             self.hint.text = "Browse by role or name. Use as A or B opens Measure."
         else:
-            self.hint.text = "Locate an object to view it. Edit selects it for movement."
+            self.hint.text = "Locate changes the view. Edit selects a movable object or its linked group."
         for i, (edit, first, second, locate) in self.buttons.items():
             edit.visible = not measuring
             markers = []
@@ -178,6 +179,9 @@ class PlantTools:
                 if (measuring or inspecting) and a.measure_picks[key] == i:
                     markers.append(f"[{key.upper()}]")
                     colour = tint
+            if a.mode in ("Move", "Layout") and a.demo.scenario.anchor == i:
+                markers.append("[Editing]")
+                colour = p.CYAN
             if a.located_id == i:
                 markers.append("[Viewing]")
                 if colour == p.WHITE:

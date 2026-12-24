@@ -73,15 +73,17 @@ def choice(demo, i):
     if roots:
         count = sum(len(sc.editor.assembly_members(j)) for j in roots)
         note = f"Root #{root}, {count} linked parts." if count > 1 else ""
-        if sc.design is not None and i >= len(sc.design):
-            note = "No reference placement. Verify the new object."
+        if sc.design is None or i >= len(sc.design):
+            action = "Translate the whole group" if count > 1 else "Adjust XYZ"
+            note = f"{note} No reference design. {action} in Edit.".strip()
         return Choice(i, "move", roots, note)
     if root in sc.restorable:
         design = sc.editor.assembly_design(root)
         if not np.array_equal(design[i], sc.editor.transform(i)):
-            return Choice(i, "restore", (root,), f"Restore the {len(design)}-part pipe run from its design.")
+            return Choice(i, "restore", (root,), f"Inspect can restore all {len(design)} pipe parts from the reference design.")
+        return Choice(i, "fixed", note="This part is already at its reference position.")
     if sc.external:
-        return Choice(i, "fixed", note="Fixed by plant data.")
+        return Choice(i, "fixed", note="Fixed by plant data. No reference design. Choose a movable object.")
     reason = {fab.ACCESS: "Protected area.", fab.PIPE: "Fixed connection.",
               fab.STRUCT: "Fixed structure."}.get(sc.model.cls[i], "Fixed by plant data.")
     return Choice(i, "fixed", note=reason)

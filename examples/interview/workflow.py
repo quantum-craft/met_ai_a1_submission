@@ -161,6 +161,8 @@ class Workflow:
         self.floor_controls.refresh()
         background = self.measure_ui.sync()
         self.batch.refresh()
+        self.compare_ui.sync()
+        self.sync_history()
         self.return_view.visible = self.located_id is not None
         r = self.selected_row
         if self._column:
@@ -176,10 +178,11 @@ class Workflow:
             floors = [floor_label(self.demo.scenario.model, r.get(k)) for k in ("floor_a", "floor_b")]
             text = f"{mode} / {r['pose_kind']} / A {floors[0]} / B {floors[1]}"
         elif self.placing:
-            text = "Editing " + self.object_label(self.demo.scenario.anchor)
+            phase = {None: "Editing", "before": "Original", "after": "Proposal"}[self.compare_ui.side]
+            text = f"{phase} / {self.object_label(self.demo.scenario.anchor)} / {background.title()}"
         else:
             text = "Plant view"
-        if (not self._column and not (self._detail and (self._only or self._isolate))
+        if (not self._column and not self._isolate and not (self._detail and self._only)
                 and not (self.located_id is not None and self._locator_mode != "context")):
             text += " / " + self.floor_controls.label
         if self.mode == "Measure" and not self._detail and background != "context":

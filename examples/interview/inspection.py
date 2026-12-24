@@ -6,6 +6,7 @@ selected pair, in the same coordinate frame and version as the reported result.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from operator import index
 
 import numpy as np
@@ -41,6 +42,18 @@ class Inspector:
         if sc is not self._scenario or not self._snapshot.is_current(sc.editor):
             raise RuntimeError("stale inspection: capture the current scenario and revision")
         return self._snapshot
+
+    @property
+    def scan_key(self):
+        """Selection can change the demo epoch without changing the editor revision."""
+        sn = self.snapshot
+        return self._demo.epoch, sn.epoch, sn.revision
+
+    def detached_snapshot(self):
+        """Only immutable mesh assets and read-only metadata may cross the thread boundary."""
+        sn = self.snapshot
+        return replace(sn, _scene=sn._scene.fork(protect_margins=True),
+                       _opts=sn._opts.copy(), _solid_cache={})
 
     def scan(self, scope="all"):
         return fc.plant_details(self.snapshot, scope=scope)

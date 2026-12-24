@@ -22,8 +22,8 @@ How the plant is drawn
       where they are committed, at the requested target, and where the path was stopped.
       Accepted placements also update the hidden instances so that changing the
       selection returns the previous subject to the plant at its committed position.
-    * A pair picked from a report is drawn in translucent blue and gold. Its
-      measured intersection is an independent red mesh, never an input asset.
+    * Blue and gold show the two objects. A measured intersection replaces
+      the covered surfaces in red. Hiding it restores both input surfaces.
     * Hiding storeys is a display filter.  The engine always checks the whole plant.
 
 Conventions: the stage is Z-up in metres, like the engine.  The engine's matrices have
@@ -58,6 +58,8 @@ ROLE_COLOR = {
     "pair_a": (0.07, 0.45, 1.00),
     "pair_b": (1.00, 0.73, 0.06),
     "intersection": (1.00, 0.015, 0.025),
+    "other_region": (0.25, 0.012, 0.023),
+    "region_edge": (1., 0.46, 0.28),
     "alternative": (0.08, 0.80, 0.60),
     "locator": (0.015, 0.83, 1.00),
     "corners": (0.68, 1.00, 1.00),
@@ -96,7 +98,7 @@ class PlantView:
         self.model = None
         self._instancer = None
         self._subject = set()  # ids drawn individually instead of by the instancer
-        self._selected_roots = set()
+        self._anchor = None
         self._volume_ids = set()
         self._pair = set()  # the same, for the highlighted pair
         self._locator = None  # focused id and the visibility settings to restore
@@ -111,7 +113,7 @@ class PlantView:
         self._editing_subject = False
         self._volumes = False
         self._hidden = set()  # ids the instancer does not draw at the moment
-        self._isolated = False  # True: draw the highlighted pair and nothing else
+        self._isolated = False  # draw only the foreground (edit group, locator, or pair)
         self._low_z = None
         self._ops = {}  # (group, id) -> transform op of an individually drawn prim
         self._looks = {}
@@ -124,6 +126,8 @@ class PlantView:
         stage, m = self.stage, scenario.model
         self._ghost.clear()
         self._draft.clear()
+        self._locator = self._cut = None
+        self._editing_subject = False
         if stage.GetPrimAtPath("/World"):
             stage.RemovePrim("/World")
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -182,17 +186,17 @@ class PlantView:
         if scenario.model is not self.model:
             self.load(scenario)
             return
-        self._ghost.clear()
+        keep_mode = self._editing_subject and bool(scenario.subject) and not self._pair
+        if not keep_mode:
+            self._ghost.clear()
         self._set_draft({})
         self._reset_selection()
         self._remove_group("alternative")
         self._alternative.clear()
-        self._isolated = False
-        self._cut = None
+        if not keep_mode:
+            self._isolated = False
         editor = scenario.editor
-        self._selected_roots = set(scenario.subject)
-        if scenario.anchor is not None:
-            self._selected_roots.add(scenario.anchor)
+        self._anchor = scenario.anchor
         self._subject = {i for root in scenario.subject for i in editor.assembly_members(root)}
         poses = {i: editor.transform(i) for i in self._subject}
         for group, look in (("committed", "committed"), ("target", "clear"), ("stop", "stop")):
@@ -217,7 +221,15 @@ class PlantView:
         # Always compare against the *baked* matrix, never the last update.
         delta = poses[:, :3, :3] - self._rotations[ids]
         if np.max(np.abs(delta)) > 1e-12:
+            # Baking a changed rotation requires new prototypes. Retain the
+            # same-plant edit view while discarding obsolete preview poses.
+            editing, mode, opacity = self._edit_active(), self.background_mode, self._ghost.opacity
+            cut = self._cut
             self.load(scenario)
+            self.cut_above(cut)
+            if editing:
+                self.editing_subject(True)
+                self.set_background(mode, .08 if opacity is None else opacity)
             return
         pos, errors, lo, hi = _placement_data(self.model, ids, poses)
         if np.any(delta):
@@ -255,7 +267,9 @@ class PlantView:
         elif name == "intersection":
             # Bring out the overlap even inside the surrounding ghost meshes.
             shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.35, 0.005, 0.005))
-        elif name in ("locator", "corners"):
+        elif name == "other_region":
+            shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(.055, .001, .002))
+        elif name in ("locator", "corners", "region_edge"):
             intensity = .32 if name == "locator" else 1.
             shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb) * intensity)
         material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
@@ -330,22 +344,38 @@ class PlantView:
         a, b = poses
         self.inspection(poses, dict(a=a, b=b), show=False)
 
-    def inspection(self, poses, row, *, only=False, show=True):
+    def inspection(self, poses, row, *, only=False, show=True, region=0):
         """Draw A and B using report order. Only an actual solved mesh can be red."""
         self._reset_selection()
         try:
             a, b = row["a"], row["b"]
             self._pair = {a, b}
             data = row.get("intersection_mesh")
+            surfaces = None
             if show and data and row.get("complete") and (row.get("overlap_m3") or 0.) > 0:
-                self._intersection(data)
+                self._intersection(data, row.get("regions", []), region)
                 self._only = bool(only)
+                surfaces = row.get("pair_surfaces")
             if not self._only:
                 UsdGeom.Xform.Define(self.stage, "/World/pair")
                 # Keep both surfaces solid when there is no volume inside them.
                 prefix = "pick_" if row.get("surface_gap_m") and not data else "pair_"
-                for i, look in ((a, prefix + "a"), (b, prefix + "b")):
-                    self._single("pair", i, look, poses[i])
+                for i, side in ((a, "a"), (b, "b")):
+                    if surfaces is None:
+                        self._single("pair", i, prefix + side, poses[i])
+                    else:
+                        # A wholly contained input can have no exposed faces.
+                        # Keep its transform for the work area outline.
+                        path = f"/World/pair/o{i}"
+                        part = surfaces[side]
+                        if part is None:
+                            prim = UsdGeom.Xform.Define(self.stage, path)
+                        else:
+                            prim, _ = self._triangles(path, np.asarray(part["vertices_m"]),
+                                                      np.asarray(part["triangles"]), prefix + side)
+                        op = prim.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
+                        op.Set(_gf(poses[i]))
+                        self._ops["pair", i] = op
                     if self.model.cls[i] == VOLUME_CLASS:
                         self._outline(i)
         except Exception:
@@ -353,7 +383,7 @@ class PlantView:
             raise
         self._apply_visibility()
 
-    def _intersection(self, data):
+    def _intersection(self, data, regions, region):
         world = np.asarray(data["vertices_m"], dtype=np.float64)
         faces = np.asarray(data["triangles"])
         if (world.ndim != 2 or world.shape[1] != 3 or not len(world) or not np.isfinite(world).all()
@@ -366,30 +396,67 @@ class PlantView:
         UsdGeom.Xform.Define(self.stage, "/World/Inspection")
         mesh, _ = self._triangles("/World/Inspection/Intersection", world - origin, faces, "intersection")
         mesh.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*map(float, origin)))
+        if not regions or not all(r.get("mesh") for r in regions):
+            return
+        if not 0 <= region < len(regions):
+            raise ValueError("Invalid region index")
+        # solids._drawing concatenates the very same sorted shell meshes.
+        # Bind once per face, with no second copy of the overlap at this depth.
+        counts = [len(r["mesh"]["triangles"]) for r in regions]
+        if sum(counts) != len(faces) or any(r["region_id"] != i for i, r in enumerate(regions)):
+            raise ValueError("Inconsistent region partition")
+        if len(regions) > 1:
+            start = sum(counts[:region])
+            end = start + counts[region]
+            indices = np.arange(len(faces), dtype=np.int32)
+            binding = UsdShade.MaterialBindingAPI(mesh.GetPrim())
+            for name, which, look in (("Active", indices[start:end], "intersection"),
+                                      ("Others", np.r_[indices[:start], indices[end:]], "other_region")):
+                subset = binding.CreateMaterialBindSubset(name, Vt.IntArray.FromNumpy(which))
+                UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(self._materials[look])
+            binding.SetMaterialBindSubsetsFamilyType(UsdGeom.Tokens.partition)
+        current = regions[region]["mesh"]
+        xyz = np.asarray(current["vertices_m"]) - origin
+        if not self._creases("/World/Inspection/Intersection/Outline", xyz,
+                             np.asarray(current["triangles"]), "region_edge"):
+            # Smooth solids have no crease to outline. Mark their true bounds
+            # with the same short corner ticks used by object selection.
+            self._corners("/World/Inspection/Intersection/Corners", .5 * (xyz.min(0) + xyz.max(0)),
+                          .5 * np.ptp(xyz, axis=0), "region_edge")
 
     def _outline(self, i):
         """Mark a keep-out zone with its actual crease edges, without face diagonals."""
         v, t = self.model.meshes[self.model.mesh[i]].geometry()
+        self._creases(f"/World/pair/o{i}/Outline", v, t, "outline")
+
+    def _creases(self, path, v, t, look):
         # The outline is an optional visual cue. Never build an unbounded
-        # second triangle mesh for a dense imported work volume.
+        # second triangle mesh for a dense imported volume.
         if len(t) > 4096:
-            return
+            return False
         xyz = v[t]
         normals = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
-        edges = {}
-        for face, normal in zip(t, normals):
-            for a, b in zip(face, np.roll(face, -1)):
-                key = min(a, b), max(a, b)
-                edges.setdefault(key, []).append(normal)
-        lines = [edge for edge, n in edges.items() if len(n) != 2 or n[0] @ n[1] < 0.999]
-        if 0 < len(lines) <= 1024:
-            # A single display mesh avoids Kit's unsupported ribbon curve
-            # fallback. Its edge thickness is purely a drawing convention.
-            radius = min(.0075, float(np.ptp(v, axis=0).min()) * .01)
-            verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], radius, seg=6)
-                                        for a, b in lines)
-            self._triangles(f"/World/pair/o{i}/Outline", verts, faces, "outline")
+        edges = np.stack([t, np.roll(t, -1, axis=1)], axis=-1).reshape(-1, 2)
+        edges.sort(axis=1)
+        order = np.lexsort((edges[:, 1], edges[:, 0]))
+        edges = edges[order]
+        first = np.r_[0, 1 + np.flatnonzero(np.any(edges[1:] != edges[:-1], axis=1))]
+        last = np.r_[first[1:], len(edges)] - 1
+        cosine = np.sum(normals[order[first] // 3] * normals[order[last] // 3], axis=1)
+        cutoff = .96 if look == "region_edge" else .999
+        lines = edges[first[(last - first != 1) | (cosine < cutoff)]]
+        lines = lines[np.any(v[lines[:, 0]] != v[lines[:, 1]], axis=1)]
+        if not 0 < len(lines) <= 1024:
+            return False
+        # A single display mesh avoids Kit's unsupported ribbon curve
+        # fallback. Its edge thickness is purely a drawing convention.
+        extent = np.ptp(v, axis=0)
+        radius = min(extent.max() * .0018 if look == "region_edge" else .0075, extent.min() * .01)
+        verts, faces = shapes.merge(shapes.cylinder_between(v[a], v[b], radius, seg=6)
+                                    for a, b in lines)
+        self._triangles(path, verts, faces, look)
+        return True
 
     def alternative(self, poses_or_None):
         """Substitute the moved instances without editing their original prototypes."""
@@ -431,7 +498,7 @@ class PlantView:
                 self._single("draft", i, "pick_" + side, self._committed[i])
 
     def set_background(self, mode, opacity=.08, picks=()):
-        """Change the surroundings without replacing a locator, measured pair or intersection."""
+        """Change only the surroundings. Keep the foreground geometry, poses and materials."""
         if mode not in ("context", "isolate", "ghost"):
             raise ValueError("Unknown background mode")
         opacity = float(opacity)
@@ -439,24 +506,22 @@ class PlantView:
             raise ValueError("Background opacity must be between 0 and 1")
         if self._instancer is None:
             return
+        selected = draft_picks(picks, len(self.model))
+        if self._editing_subject and not (self._subject or self._pair or self._locator or selected):
+            # A plant with no editable objects must not become an empty viewport.
+            mode = "context"
         if mode != "ghost":
             self.reveal = None
-        selected = draft_picks(picks, len(self.model))
         if (selected == self._draft and mode == self.background_mode
                 and (mode != "ghost" or self._ghost.opacity == opacity)
                 and not (mode == "isolate" and self._ghost.layer is not None)):
             return
         try:
             self._set_draft(selected)
-            if mode == "ghost":
-                # Keep pair, evidence, locator and selection materials fully independent.
-                extra = ("alternative",) if self._editing_subject and not self._locator else (
-                    "committed", "alternative")
-                self._ghost.set(opacity, (*CLASS_COLOR, *extra))
-            else:
+            if mode != "ghost":
                 self._ghost.clear()
             self._isolated = mode == "isolate"
-            self._apply_visibility()
+            self._apply_visibility(ghost=opacity if mode == "ghost" else None)
         except Exception:
             self.clear_background()
             raise
@@ -496,12 +561,19 @@ class PlantView:
 
     def editing_subject(self, enabled):
         if enabled != self._editing_subject:
+            self.reveal = None
             self._editing_subject = enabled
             self._apply_visibility()
 
+    def _edit_active(self):
+        # A measured pair or a temporary search view takes over the foreground.
+        return self._editing_subject and self._locator is None and not self._pair and not self._draft
+
     def _subject_visible(self, i):
-        editing = self._editing_subject and self._locator is None
-        if not self._volumes and i in self._volume_ids and not (editing and i in self._selected_roots):
+        editing = self._edit_active()
+        # A linked work area can itself be a root in the controller's move
+        # group. Only an explicitly selected area may override the display filter.
+        if not self._volumes and i in self._volume_ids and not (editing and i == self._anchor):
             return False
         return editing or self._cut is None or self._low_z[i] < self._cut
 
@@ -510,7 +582,9 @@ class PlantView:
         if self._only:
             return False
         if i in self._foreground_ids:
-            return True
+            # Comparison can hide the committed copy. Never allow a ray against
+            # committed geometry to select a phantom at the old location.
+            return not self._edit_active() or self._looks.get("committed") is not None
         if self._isolated or self._ghost.opacity == 0. or (
                 not include_background and self._ghost.layer is not None):
             return False
@@ -530,25 +604,25 @@ class PlantView:
             self._cut, self._isolated = cut, mode == "isolated"
             UsdGeom.Xform.Define(self.stage, "/World/locator")
             self._single("locator", i, "locator", self._committed[i])
-            self._locator_corners(i, target)
+            half = .5 * (self._box_hi[i] - self._box_lo[i])
+            self._corners("/World/locator/Corners", target, half, "corners")
             self._apply_visibility()
         except Exception:
             self.clear_locator()
             raise
         return eye, target, mode
 
-    def _locator_corners(self, i, center):
+    def _corners(self, path, center, half, look):
         """Mark the bounds with short ticks. Keep their cost independent of mesh density."""
-        half = .5 * (self._box_hi[i] - self._box_lo[i])
-        size = max(float(half.max()), .001)
-        half += .045 * size
+        size = float(half.max()) if look == "region_edge" else max(float(half.max()), .001)
+        half = half + .045 * size
         ticks = []
         for vertex in np.ndindex(2, 2, 2):
             signs = 2 * np.array(vertex) - 1
             start = signs * half
             for step in np.diag(signs * np.minimum(.22 * size, .6 * half)):
                 ticks.append(shapes.cylinder_between(start, start - step, .006 * size, seg=6))
-        mesh, _ = self._triangles("/World/locator/Corners", *shapes.merge(ticks), "corners")
+        mesh, _ = self._triangles(path, *shapes.merge(ticks), look)
         mesh.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*map(float, center)))
 
     def frame(self, ids=None, *, poses=None, direction=None, aspect=1., fov_ratio=1.,
@@ -623,16 +697,35 @@ class PlantView:
         self._apply_visibility()
 
     def reveal_pair(self, eye, poses):
-        """Temporarily hide background above or in front of the measured pair.
+        """Temporarily hide background above or in front of the measured pair."""
+        if self._pair and self.background_mode == "ghost":
+            _, _, low, high = _placement_data(self.model, list(poses), np.stack(list(poses.values())))
+            self._toggle_reveal(eye, low, high)
 
-        Conservative boxes can hide extra neighbours. Keep the user's cut intact.
+    def reveal_edit(self, eye, poses=None):
+        """Reveal the assembly at its committed and optional preview locations.
+
+        Sample the two group bounds only on request. Drag frames never rescan
+        the plant or change the active cut and work-area settings.
         """
+        if not self._edit_active() or self.background_mode != "ghost" or not self._foreground_ids:
+            return
+        ids = list(self._foreground_ids)
+        low = [self._box_lo[ids].min(axis=0)]
+        high = [self._box_hi[ids].max(axis=0)]
+        if poses:
+            _, _, lo, hi = _placement_data(self.model, ids, np.stack([poses[i] for i in ids]))
+            low.append(lo.min(axis=0))
+            high.append(hi.max(axis=0))
+        self._toggle_reveal(eye, np.stack(low), np.stack(high))
+
+    def _toggle_reveal(self, eye, low, high):
+        """Conservative boxes can hide extra neighbours. Keep the user's cut intact."""
         if self.reveal is not None:
             self.reveal = None
-        elif self._pair and self.background_mode == "ghost":
+        else:
             from picking import segment_candidates
             eye = np.asarray(eye)
-            _, _, low, high = _placement_data(self.model, list(poses), np.stack(list(poses.values())))
             top = float(high[:, 2].max())
             hide = set(np.flatnonzero(self._low_z >= top).tolist())
             for lo, hi in zip(low, high):
@@ -640,17 +733,27 @@ class PlantView:
                                  (.1, .1, .5), (.9, .9, .5), (.1, .9, .5), (.9, .1, .5)):
                     pt = lo + (hi - lo) * fraction
                     hide.update(segment_candidates(eye, pt-eye, self._box_lo, self._box_hi, 1.).tolist())
-            hide.difference_update(self._pair)
+            hide.difference_update(self._foreground_ids)
             self.reveal = top, hide
         self._apply_visibility()
 
-    def _apply_visibility(self) -> None:
+    def _apply_visibility(self, *, ghost=None) -> None:
+        editing = self._edit_active()
+        opacity = self._ghost.opacity if ghost is None else ghost
+        if opacity is not None:
+            # A previous edit's committed copies rejoin the background when
+            # locating a different object or investigating a reported pair.
+            # Preview, stop, manipulator and evidence materials are independent.
+            extra = ("alternative",) if editing else ("committed", "alternative")
+            self._ghost.set(opacity, (*CLASS_COLOR, *extra))
         off = self._subject | self._pair | set(self._alternative)
         located = self._locator[0] if self._locator is not None else None
         foreground = set(self._pair)
         if located is not None:
             foreground.add(located)
-        if not self._pair:
+        if editing:
+            foreground.update(i for i in self._subject if i not in self._alternative and self._subject_visible(i))
+        elif not self._pair:
             foreground.update(i for i in self._draft if self._subject_visible(i))
         self._foreground_ids = frozenset() if self._only else frozenset(foreground)
         off.update(foreground)
@@ -678,8 +781,13 @@ class PlantView:
             elif group == "alternative":
                 hide |= self._cut is not None and self._alternative[i] >= self._cut
                 hide |= i in self._volume_ids and not self._volumes
+            elif editing:
+                # Only the parent look controls whether a preview or stop was
+                # requested. Keep all three edit copies through Isolate and 0%.
+                hide = i not in foreground
             else:
-                hide |= i in self._alternative or not self._subject_visible(i)
+                hide |= (group in ("target", "stop") or i in self._alternative
+                         or not self._subject_visible(i))
             if not hide and group in ("alternative", "committed"):
                 self._visible_copies.add(i)
             prim = op.GetAttr().GetPrim()

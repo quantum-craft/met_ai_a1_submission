@@ -9,6 +9,9 @@ needs on top of it:
 * **Every command names the revision it was based on.**  An accepted commit and a rule
   change advance the revision; a command that names an older one is answered ``STALE``
   and does nothing.
+* **Undo and redo revisit designs.**  They restore only recorded placements in this
+  editor under the same rules, recheck the whole plant and advance the revision.
+  A restored design can contain violations. Neither command certifies transport.
 * **Rigid assemblies move together.**  Objects that share a nonzero group form one
   assembly.  Its first live id is its root; targets are given for roots only and the
   other members follow rigidly. A separate design restoration can replace all poses
@@ -26,6 +29,7 @@ Results are dicts with ``status`` and ``revision``:
     REVIEW    the engine could not certify the path, or a status is unknown
     STALE     the command was based on an older revision
     UPDATED   a rule was replaced and the whole scene rechecked
+    EMPTY     no such design history step
 
 All poses are absolute 4x4 world transforms in metres.
 """
@@ -94,6 +98,17 @@ class MeasurementInputs(NamedTuple):
     revision: int
 
 
+class _Placement(NamedTuple):
+    """Exact committed world poses, including linked roots and assembly children."""
+
+    epoch: int
+    rule_revision: int
+    action: str
+    ids: np.ndarray
+    before: np.ndarray
+    after: np.ndarray
+
+
 class Editor:
     """Create a private revision 0 from a populated Scene.
 
@@ -129,6 +144,9 @@ class Editor:
         self._lock = RLock()
         self._epoch = next(_EPOCHS)
         self._revision = 0
+        self._rule_revision = 0
+        self._undo: list[_Placement] = []
+        self._redo: list[_Placement] = []
         self._opts = Options() if options is None else options.copy()
         # Edits need the full, fresh answer: no cached verdicts, no stopping at the first hit.
         self._opts.use_cache = False
@@ -184,7 +202,7 @@ class Editor:
 
     @property
     def revision(self) -> int:
-        """Number of accepted commits and rule changes so far."""
+        """Number of accepted edits, history steps and rule changes so far."""
         with self._lock:
             return self._revision
 
@@ -255,7 +273,59 @@ class Editor:
             spare = trial.fork()
             self._scene, self._spare, self._pending = trial, spare, None
             self._revision += 1
+            self._rule_revision = self._revision
+            self._undo.clear()
+            self._redo.clear()
             return self._result("UPDATED", clashes=trial.num_clashes)
+
+    # ---------------------------------------------------------- design history
+    @property
+    def can_undo(self) -> bool:
+        with self._lock:
+            return bool(self._undo)
+
+    @property
+    def can_redo(self) -> bool:
+        with self._lock:
+            return bool(self._redo)
+
+    def undo(self, expected: int) -> dict:
+        """Restore the design preceding the last commit. No travel path is checked."""
+        return self._replay(expected, self._undo, self._redo, forward=False)
+
+    def redo(self, expected: int) -> dict:
+        """Reapply the last undone design. A new edit discards this branch."""
+        return self._replay(expected, self._redo, self._undo, forward=True)
+
+    def _replay(self, expected, source, destination, *, forward) -> dict:
+        with self._lock:
+            if _integer_id(expected) != self._revision:
+                return self._result("STALE", path_checked=False)
+            if not source:
+                return self._result("EMPTY", path_checked=False)
+            step = source[-1]
+            if step.epoch != self._epoch or step.rule_revision != self._rule_revision:
+                return self._result("STALE", path_checked=False)
+            ids = tuple(map(int, step.ids))
+            poses = step.after if forward else step.before
+            if not self._support_ok(dict(zip(ids, poses))):
+                return self._result("BLOCKED", reason="support", path_checked=False)
+
+            # A trusted past placement may predate a repair. Recompute its actual
+            # verdict on a detached scene before changing the live pair of buffers
+            # or consuming history. No arbitrary user poses enter this path.
+            trial = self._scene.fork()
+            trial.move(step.ids, poses, self._opts, rigid_group=False)
+            trial.check_all(self._opts)
+            verdict = "CLEAR"
+            if trial.num_clashes:
+                verdict = "REVIEW" if _UNKNOWN in trial.clashes()["status"] else "BLOCKED"
+            destination.append(step)
+            source.pop()
+            self._scene, self._spare, self._pending = trial, self._scene, (step.ids, poses)
+            self._revision += 1
+            return self._result("ACCEPTED", path_checked=False, action=step.action,
+                                ids=ids, clashes=trial.num_clashes, verdict=verdict)
 
     # ------------------------------------------------------------------ moves
     def preview(self, expected: int, targets: Mapping[int, np.ndarray]) -> dict:
@@ -386,7 +456,7 @@ class Editor:
                 return self._result("STALE", path_checked=False)
             if any(isinstance(i, (bool, np.bool_)) for i in targets):
                 raise TypeError("expected integer root IDs")
-            return self._layout_endpoint(self._expand(targets), commit=True)
+            return self._layout_endpoint(self._expand(targets), commit=True, action="layout")
 
     def _copy_designs(self, designs):
         if not isinstance(designs, Mapping):
@@ -443,9 +513,9 @@ class Editor:
                 changed |= not np.array_equal(current, pose)
             if not changed:
                 return self._result("BLOCKED", reason="unchanged", path_checked=False)
-            return self._layout_endpoint(goals, commit=commit)
+            return self._layout_endpoint(goals, commit=commit, action="restore")
 
-    def _layout_endpoint(self, goals, *, commit: bool) -> dict:
+    def _layout_endpoint(self, goals, *, commit: bool, action: str) -> dict:
         if not self._support_ok(goals):
             return self._result("BLOCKED", reason="support", path_checked=False)
         ids = np.array(list(goals), dtype=np.uint32)
@@ -453,11 +523,12 @@ class Editor:
         # A disappearing Unknown is not evidence that a clash was resolved.
         resolved = sum(status != _UNKNOWN and (a in goals or b in goals)
                        for (a, b), status in _pairs(self._scene.clashes()).items())
-        result = self._commit_endpoint(goals, ids, poses, resolved=resolved, commit=commit)
+        result = self._commit_endpoint(goals, ids, poses, resolved=resolved, commit=commit, action=action)
         result["path_checked"] = False
         return result
 
-    def _commit_endpoint(self, goals, ids, poses, *, resolved: int, commit: bool = True) -> dict:
+    def _commit_endpoint(self, goals, ids, poses, *, resolved: int, commit: bool = True,
+                         action: str = "move") -> dict:
         """Callers hold the writer lock and have checked named supports."""
         if not commit:
             # A preview must not consume the spare or its pending replay.
@@ -481,6 +552,11 @@ class Editor:
             return self._result("REVIEW" if unknown else "BLOCKED", reason="endpoint", pairs=failed)
         if not commit:
             return self._result("CLEAR", resolved=resolved, clashes=trial.num_clashes)
+        # ids and poses were packed by this editor. Retain no caller-owned arrays.
+        before = np.stack([self._scene.transform(i) for i in goals])
+        ids.flags.writeable = before.flags.writeable = poses.flags.writeable = False
+        self._undo.append(_Placement(self._epoch, self._rule_revision, action, ids, before, poses))
+        self._redo.clear()
         # The old live scene becomes the spare, one command behind.
         self._scene, self._spare, self._pending = trial, self._scene, (ids, poses)
         self._revision += 1

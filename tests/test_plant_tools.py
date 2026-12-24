@@ -128,3 +128,25 @@ def test_role_filter_is_exact_and_edit_actions_respect_context(tools):
     tools.app.inputs.dirty = False
     tools.buttons[1][0].clicked_fn()
     tools.app.edit_body.assert_called_once_with(1)
+
+
+def test_missing_reference_design_uses_declared_permissions(tools):
+    import repairs
+    a = tools.app
+    # Rename the post misleadingly in the fixture. Membership and permissions
+    # still come from plant data, never the asset label or search text.
+    assert repairs.choice(a.demo, 0).kind == "fixed"
+    assert "No reference design" in tools.buttons[0][0].tooltip
+    model = a.demo.scenario.model
+    for i in range(len(model)):
+        if a.demo.scenario.editor.owner(i) != i:
+            pick = repairs.choice(a.demo, i)
+            assert pick.kind == "move"
+            assert "No reference design" in pick.note and "whole group" in pick.note
+            a.demo.select_object(i)
+            a.mode = "Layout"
+            tools.update_selection()
+            assert "[Editing]" in tools.labels[i][0].text
+            break
+    else:
+        pytest.fail("expected a group child")

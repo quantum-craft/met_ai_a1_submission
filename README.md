@@ -19,11 +19,19 @@
 C:\isaacsim\python.bat examples\interview\app.py --plant examples\plants\workshop.json
 ```
 
-按 `Check whole plant` 找支柱與儀器的 100 L 交集。點選該列後按 `Edit B`，在 X 位移欄輸入 `2000`（mm），按 `Apply preview`、`Commit layout`。按 `2 Measure` 查看同一對間隙 1,900 mm，回 `3 Inspect` 重查 0 筆。沒有違規時也可在 `Find object` 按角色或名稱搜尋，再按 `Edit`。
+**先從陌生廠房找違規。** 在 `3 Inspect` 按 `Check whole plant`，或選 `Equipment x building` 縮小到設備對建築。兩種查詢都含所有樓層及跨層配對。青色外框表示目前範圍，檢查中為藍色，完成後以綠、紅、金黃分別標出 `CLEAR`、`BLOCKED`、`REVIEW`。完成後按同一範圍會重查，可核對 `Run #` 和耗時。Workshop 初始全廠只有一對，點開即可看到儀器和支柱的 100 L 交集。
+
+**逐筆調查。** 多筆結果可先搜尋，再展開 `Filter results` 分類及排序，點入一列後用 `Previous pair`／`Next pair` 沿結果跨頁查看。`Previous region`／`Next region` 在同一配對有多個交區時出現。亮紅色表示目前交區，白點標出其內點。按 `Back` 回到目前那一列。遇到 `View volume upper bounds`，可直接找出只有體積上界的配對。詳見[檢測狀態與操作步驟](docs/展示操作手冊.md#在-inspect-檢查全廠與追蹤違規)。
+
+**從現場挑一件來編輯。** 若正在查看明細，先按 `Back` 回清單。按 `1 Edit` → `Pick to edit`，在視埠點儀器，從候選列按 `Edit` 確認。也可在 `Find object` 依角色搜尋 `precision`，按 `Locate` 查看位置，再按 `Edit`。選取群組子件會連動整組。背景擋住操作時可切到 `Ghost`，按 `Reveal edit` 暫藏遮擋物，按 `Undo reveal` 恢復顯示。
+
+**比較提案再提交。** 在 Workshop 選 `Layout`，X 位移填 `2000`（mm），Y、Z 為 0，按 `Apply preview`。選 `Whole plant` → `Compare layouts`，預期違規 1 → 0。在 `Resolved` 查看支柱與儀器原有的 100 L 交集。按 `Back to edit`，可用 `Original` 和 `Proposal` 切換兩版。按 `Resume edit` → `Commit layout` 提交設計終點。若要驗證整段搬運，請在提交前改用 `Move` 並重新預覽。
+
+**誤按提交時**，保留目前場景，按 REV 旁的 `Undo` 撤銷，或按 `Redo` 重做。每次成功操作會增加版號並重查全廠，舊違規也可能復現。設計歷史適用於平移、設計換位和管組復位，切換主體仍然有效。重開場景或變更檢測規則會清除歷史。操作步驟見[展示操作手冊](docs/展示操作手冊.md#撤銷與重做已提交的設計)。
 
 **不必先知道物件編號。** 在 `2 Measure` 按 `Reset pair`，依想回答的問題操作。
 
-- **哪根支柱最近？** 展開 `Find nearest / Batch clearance`。以上面的 Workshop 為例，A 選 `Role` → `precision`，B 選 `Asset` → `Browse` → `post`。保留 `Nearest K`、`1`、`Distance`，按 `Find nearest`。每台設備各自排名，並列會一起列出。換廠時按實際資產選擇，內建廠房的柱子是 `column`。若要先看哪一對最缺間隙，改選 `Least margin`，再執行查詢。
+- **哪根支柱最近？** 展開 `Find nearest / Batch clearance`。以上面的 Workshop 為例，A 選 `Role` → `precision`，B 選 `Asset` → `Browse` → `post`。保留 `Nearest K`、`1`、`Distance`，按 `Find nearest`。若已提交上述換位，儀器與支柱間隙應為 1,900 mm。每台設備各自排名，並列會一起列出。換廠時按實際資產選擇，內建廠房的柱子是 `column`。若要先看哪一對最缺間隙，改選 `Least margin`，再執行查詢。
 - **眼前兩件相隔多遠？** 按 `Pick A` 後在視埠點第一件，再按 `Pick B` 點第二件。若同一方向命中多件，從前到後的清單中選一件。也可用 `Find object` 依角色或名稱找物件，按 `Locate` 確認位置，再按 `Choose first (A)` 或 `Choose second (B)`。選好後按 `Measure pair`。
 
 進入明細後，按 `Focus (F)` 拉近間隙或交區。想保留周圍參照物，可從 `Focus` 旁的下拉選單改選 `Ghost`，用 `Opacity (%)` 調淡背景。視線仍受阻時可按 `Reveal pair` 暫時隱藏遮擋物，按 `Undo reveal` 恢復。樓層切面和透明度只影響顯示，批次量測仍涵蓋所選集合的所有樓層。若看到 `REVIEW` 或搜尋半徑內沒有候選，請先依[展示操作手冊的量測步驟](docs/展示操作手冊.md#在-measure-精查合格與不合格配對)核對範圍與判定。
