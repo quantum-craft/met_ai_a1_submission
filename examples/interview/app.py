@@ -6,7 +6,7 @@ Run from the project root with Isaac Sim's own Python:
     C:\\isaacsim\\python.bat examples\\interview\\app.py --scenario injected
     C:\\isaacsim\\python.bat examples\\interview\\app.py --selftest out_dir
 
-The panel routes motion to a path query and an incremental endpoint trial.
+Move checks a path and a target. Layout only tests the proposed design endpoint.
 Inspection and measurement use revision-bound snapshots. The USD scene is
 display-only and never supplies poses for a collision decision.
 
@@ -107,7 +107,7 @@ from kit_backend import load_backend  # noqa: E402
 # What the panel offers per scenario.  Offsets are millimetres from the home pose.
 PANEL = {
     "clean": dict(presets=(), slider=0),
-    "injected": dict(presets=(), slider=0),
+    "injected": dict(presets=(0, 1000, 4000), slider=4000),
     "move": dict(presets=(50, 180, 190, 210, 215, 1000), slider=1000),
     "instrument": dict(presets=(100, 199, 200, 900), slider=1000),
     "review": dict(presets=(0.4, 200), slider=300),
@@ -121,6 +121,7 @@ VIEWS = {
     "injected": {
         "Outside": ((-70, -100, 130), (80, 40, 30), None),
         "Level 4 open": ((40, -50, 85), (85, 40, 24), 27.5),
+        "Stair clash": ((3.5, 1.2, 15.0), (3.5, 3.5, 7.2), 10.3),
     },
     "move": {
         "Under the slab": ((128.6, 68.2, 20.6), (133.6, 75.2, 23.6), None),
@@ -215,23 +216,41 @@ class App:
             self.window.dock_in(target, ui.DockPosition.LEFT, 0.34)
 
     # ------------------------------------------------------------------ scenarios and views
-    def _capture(self):
+    @property
+    def placing(self):
+        return self.mode in ("Move", "Layout")
+
+    def _capture(self, mode=None):
         self.inspector = inspection.Inspector(self.demo)
-        self.motion = motion.Motion(self.demo, self.inspector.snapshot)
+        self.motion = motion.Motion(self.demo, self.inspector.snapshot, layout=(mode or self.mode) == "Layout")
         self.frame = None
 
-    def open(self, name):
+    def open_subject(self, name):
+        """Scenario buttons intentionally reset the plant, keeping the selected edit mode."""
+        self.open(name, placement=self.mode)
+
+    def open(self, name, *, placement=None):
         started = time.perf_counter()
-        same = not self._column and self.demo.scenario is not None and self.demo.scenario.name == name
+        previous = self.demo.scenario
+        sc = self.demo.open(name)
+        if name == "injected" and placement:
+            self.demo.select_stair_machine()
+        same = (not self._column and previous is not None and previous.name == name
+                and previous.subject == sc.subject)
+        self._mount(same, placement or ("Move" if sc.subject else "Inspect"))
+        log(f"scenario '{name}' open in {time.perf_counter() - started:.2f} s")
+
+    def _mount(self, same, mode):
+        sc = self.demo.scenario
+        name = sc.name
         self.overlay.remove_rail()
         self.overlay.clear()
         self._column = self._detail = self._editing = False
         self._comparison = self._return_camera = self.selected_row = None
         self._scope = "all"
-        sc = self.demo.open(name)
         self.inputs.reset()
         self.cuda_button.enabled = True
-        self._capture()
+        self._capture(mode)
         if same:
             self.view.clear_inspection()
             self.view.alternative(None)
@@ -265,15 +284,18 @@ class App:
             self.overlay.handle(0., "drag me")
         self.id_a.model.set_value(11496 if name == "injected" else 0)
         self.id_b.model.set_value(13692 if name == "injected" else 1)
-        self._mode("Move" if sc.subject else "Inspect")
+        self._mode(mode)
         self._clear_results()
         self._show(None)
-        log(f"scenario '{name}' open in {time.perf_counter() - started:.2f} s")
+        if name == "injected" and sc.subject:
+            self.look("Stair clash")
 
     def _mode(self, name):
         sc = self.demo.scenario
         panel.mode(self, name)
         self.scenario_label.text = f"{sc.name}   /   {len(sc.model):,} objects, {len(sc.subject)} of them move"
+        if name == "Layout":
+            self.scenario_label.text = f"LAYOUT   /   {sc.name}   /   Design only. Path not checked."
         self.rev_badge.text = f"REV  {self.demo.revision}   "
         self.offset_label.text = f"Home offset (mm)   /   {sc.name}   /   {len(sc.subject)} linked"
         self.alert.text = self.backend_error
@@ -282,11 +304,16 @@ class App:
             if name != "Measure":
                 for label in VIEWS[sc.name]:
                     ui.Button(label, clicked_fn=lambda v=label: self.look(v))
-                if name == "Move":
+                if self.placing:
                     ui.Button("Drag view", clicked_fn=self.drag_view)
             else:
                 ui.Button("Return to plant", clicked_fn=lambda: self.switch_mode("Inspect"))
-        if name == "Move":
+        if self.placing:
+            if self.motion.layout != (name == "Layout"):
+                self.motion.cancel()
+                self.motion = motion.Motion(self.demo, self.inspector.snapshot, layout=name == "Layout")
+                self.accepted = None
+                self.replay_button.enabled = False
             self.inputs.sync()
         else:
             self.inputs.paint()
@@ -295,6 +322,8 @@ class App:
             "Synthetic plant: positive components checked separately." if sc.name != "review"
             else "Contact may be allowed. A REVIEW path cannot be committed."
         )
+        if name == "Layout" and sc.name == "review":
+            self.picture_label.text = "Contact policy: 0.5 mm depth tolerance. No positive-volume audit."
 
     def _clear_results(self):
         self.layout_label.text = self.plant_label.text = self.legend_label.text = ""
@@ -311,8 +340,14 @@ class App:
             return
         self._restore_plant()
         self.cancel()
-        if name == "Move" and not self.demo.scenario.subject:
-            self.open("move")
+        if name in ("Move", "Layout") and not self.demo.scenario.subject:
+            if name == "Layout" and self.demo.scenario.name == "injected":
+                # Keep the inspected editor and its revision. USD must now draw
+                # the machine separately from the static point instancer.
+                self.demo.select_stair_machine()
+                self._mount(False, name)
+            else:
+                self.open("move", placement=name)
             return
         self._mode(name)
         if name == "Inspect":
@@ -349,7 +384,7 @@ class App:
         if restore and self._return_camera is not None:
             self._camera(*self._return_camera)
         self._return_camera = None
-        if self.mode == "Move":
+        if self.placing:
             self._show(self.reply)
             if self.frame:
                 self._end_summary(self._detail_state)
@@ -390,6 +425,12 @@ class App:
             self.inputs.handles = False
             self.inputs.coords.lock = None
             self.inputs.sync()
+        if sc.name == "injected":
+            # The exterior wall obscures the rail from the usual side camera.
+            self.look("Stair clash")
+            eye, center, _ = VIEWS["injected"]["Stair clash"]
+            self._camera(eye, center, focal=self._aperture * np.linalg.norm(np.subtract(eye, center)) / 8.)
+            return
         lo, hi = self._subject_box
         length = self.slider.max / ctl.MM
         middle = 0.5 * (lo + hi) + sc.axis * (0.5 * length)
@@ -719,7 +760,7 @@ class App:
             self._quiet = False
 
     def _slider_began(self, _model):
-        if self._quiet or self.mode != "Move" or not self.slider.enabled:
+        if self._quiet or not self.placing or not self.slider.enabled:
             return
         self._slider_cancelled = False
         self._editing = True
@@ -738,7 +779,7 @@ class App:
         self._settle()
 
     def _slider_moved(self, model):
-        if not self._quiet and not self._slider_cancelled and self.mode == "Move" and self.slider.enabled:
+        if not self._quiet and not self._slider_cancelled and self.placing and self.slider.enabled:
             self.preview(model.as_float)
 
     def _rail_dragged(self, metres):
@@ -763,6 +804,8 @@ class App:
         self.preview_target()
 
     def preview_target(self):
+        if not self.placing:
+            return
         self._leave_detail(restore=True)
         self.commit_button.enabled = False
         self.plant_label.text = ""
@@ -788,9 +831,11 @@ class App:
             f"From {f['delta_from_target_id'] or 'committed'}    +{len(d['added'])} new    "
             f"-{len(d['resolved'])} resolved    {len(d['changed'])} changed"
         )
+        if self.mode == "Layout":
+            self.end_label.text += f"\nWhole plant    {f['before_count']} -> {f['after_count']} policy violations"
 
     def _settle(self):
-        if self.frame is None or self.mode != "Move" or self.inputs.busy or self.inputs.dirty:
+        if self.frame is None or not self.placing or self.inputs.busy or self.inputs.dirty:
             return
         tid = self.frame["target_id"]
         if not self.motion.is_current(tid):
@@ -808,7 +853,8 @@ class App:
         self.commit_button.enabled = self._can_commit()
 
     def _can_commit(self):
-        return bool(self.mode == "Move" and self.frame and not self.inputs.busy
+        return bool(self.placing and self.frame and not self.inputs.busy
+                    and self.motion.layout == (self.mode == "Layout")
                     and not self.inputs.dirty and self.motion.can_commit_xyz(
                         self.inputs.coords.mm, self.frame["target_id"]))
 
@@ -851,7 +897,8 @@ class App:
             return
         self.cancel()
         xyz, revision = self.accepted.xyz_mm, self.accepted.based_on
-        reply = self.demo.commit_xyz(xyz, revision=revision, epoch=self.accepted.epoch)
+        submit = self.demo.commit_layout_xyz if self.accepted.command == "layout commit" else self.demo.commit_xyz
+        reply = submit(xyz, revision=revision, epoch=self.accepted.epoch)
         self._show(reply)
         log("replay", f"{xyz} mm at revision {revision}:", ctl.describe(reply))
 
@@ -1056,8 +1103,9 @@ class App:
         frames(60)
         from kit_move_checks import move_checks
         move_checks(self, expect, shows, shot, frames, click, drive)
-        from kit_checks import workspace_checks
+        from kit_checks import workspace_checks, layout_checks
         workspace_checks(self, expect, shows, shot, frames, click)
+        layout_checks(self, expect, shows, shot, frames, click)
         # Check a delivered frame, since writing a resize request can succeed
         # even when the renderer has stopped producing images.
         window = importlib.import_module("omni.appwindow").get_default_app_window()

@@ -149,6 +149,44 @@ def layout_report():
     return _finish(sn, data, [original_rows, batch["rows"]] + [p["rows"] for p in proposals])
 
 
+def layout_commit_report():
+    """Repeat the two UI decisions on one live editor and re-scan the accepted design."""
+    from inspection import Inspector, STAIR_PAIR
+    from motion import Motion
+
+    demo = ctl.Demo()
+    demo.open("injected")
+    demo.select_stair_machine()
+    before = Inspector(demo)
+    def states(rows):
+        return {(r["a"], r["b"], r["status"]) for r in rows}
+
+    initial = states(demo.check_plant().rows)
+    attempts = []
+    for layout, mm in ((False, 4000), (True, 1000), (True, 4000)):
+        edit = Motion(demo, before.snapshot, layout=layout)
+        reply, frame = edit.preview(mm)
+        _, rows = edit.settle(frame["target_id"])
+        accepted = edit.can_commit(mm)
+        result = edit.commit(mm) if accepted else None
+        attempts.append(dict(mode="Layout" if layout else "Move", offset_x_mm=mm,
+                             path_checked=frame["path_checked"], path_status=frame["path_status"],
+                             endpoint=frame["end_status"], reason=reply.reason,
+                             affected=len(rows), can_commit=accepted,
+                             commit_status=result.status if result else None, revision=demo.revision))
+    current = Inspector(demo)
+    after = states(demo.check_plant().rows)
+    structures = current.scan("equipment_structure")
+    if (len(initial) != 12 or initial - after != {(*STAIR_PAIR, "hard")} or after - initial
+            or demo.revision != 1 or structures["rows"] or not structures["complete"]
+            or [a["can_commit"] for a in attempts] != [False, False, True]
+            or attempts[-1]["commit_status"] != "ACCEPTED"):
+        raise RuntimeError("unexpected layout or equipment vs structure result")
+    return dict(scope="layout_commit", coverage="affected_policy_pairs", complete=True,
+                before_count=len(initial), after_count=len(after), resolved=list(STAIR_PAIR),
+                equipment_structure_after=len(structures["rows"]), attempts=attempts)
+
+
 def _example(r):
     metric = []
     if r["shortfall_m"] is not None:
@@ -166,6 +204,13 @@ def _example(r):
 
 def print_report(data):
     print(f"\n=== {data['scope']}  {data['coverage']}  complete={data['complete']}")
+    if data["scope"] == "layout_commit":
+        for a in data["attempts"]:
+            print(f"  {a['mode']} +X {a['offset_x_mm']} mm   path {a['path_status']}   "
+                  f"target {a['endpoint']}   {a['commit_status'] or 'not applied'}   rev {a['revision']}")
+        print(f"  Design only. Plant {data['before_count']} -> {data['after_count']}, "
+              f"resolved {data['resolved']}, equipment x building {data['equipment_structure_after']}")
+        return
     if data["scope"] == "drag":
         for f in data["frames"]:
             path, rows = f["path"], f["rows"]

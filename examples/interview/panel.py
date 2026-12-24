@@ -65,8 +65,10 @@ def build(app):
                 app.rev_badge = ui.Label("", width=0, style={"color": p.MUTED})
             app.tabs = {}
             with ui.HStack(height=32, spacing=4):
-                for mode in ("Inspect", "Move", "Measure"):
+                for mode in ("Inspect", "Move", "Layout", "Measure"):
                     app.tabs[mode] = button(mode, lambda x=mode: app.switch_mode(x))
+                app.tabs["Layout"].tooltip = "Revise the design. Only the destination is checked."
+                app.tabs["Move"].tooltip = "Check the entire transport path and the destination."
             app.scenario_label = caption(color=p.MUTED, size=13)
             app.inspect_bar = ui.VStack(height=0, spacing=4)
             with app.inspect_bar:
@@ -83,9 +85,9 @@ def build(app):
             app.move_bar = ui.VStack(height=0, spacing=4)
             with app.move_bar:
                 with strip():
-                    for name, title in (("move", "Machine + 15"), ("instrument", "Foreign pipe"),
-                                        ("review", "No proof")):
-                        button(title, lambda n=name: app.open(n))
+                    for name, title in (("move", "Machine + 15"), ("injected", "Stair #13692"),
+                                        ("instrument", "Foreign pipe"), ("review", "No proof")):
+                        button(title, lambda n=name: app.open_subject(n)).tooltip = "Open a fresh scenario"
                 with strip():
                     app.commit_button = button("Commit", app.commit)
                     app.cancel_button = button("Cancel", app.cancel)
@@ -101,7 +103,7 @@ def build(app):
                 with strip():
                     app.rule_button = button("Pipe rule 40 mm", app.tighten_rule)
                     app.replay_button = button("Replay commit", app.replay)
-                    button("Reset scenario", lambda: app.open(app.demo.scenario.name))
+                    button("Reset scenario", lambda: app.open_subject(app.demo.scenario.name))
             app.measure_bar = ui.VStack(height=0, spacing=4)
             with app.measure_bar:
                 caption("COLUMN TEST    /    25 mm required", p.CYAN, 13)
@@ -163,7 +165,11 @@ def build(app):
 def mode(app, name):
     app.mode = name
     app.inspect_bar.visible = name == "Inspect"
-    app.move_bar.visible = app.motion_summary.visible = name == "Move"
+    app.move_bar.visible = app.motion_summary.visible = app.placing
+    app.commit_button.text = "Commit layout" if name == "Layout" else "Commit"
+    app.commit_button.tooltip = ("Update design only. No transport path is checked."
+                                 if name == "Layout" else "Recheck path and endpoint before moving")
+    app.end_button.text = "Check target" if name == "Layout" else "End pose only"
     app.measure_bar.visible = name == "Measure"
     for tab, button_widget in app.tabs.items():
         button_widget.style = ({"background_color": 0xFF77602B, "color": p.WHITE}

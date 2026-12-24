@@ -3,9 +3,9 @@
 A ``Scene`` answers "what collides now".  An ``Editor`` adds the rules an editing tool
 needs on top of it:
 
-* **Nothing is changed unless it was checked.**  A move is swept along its whole path,
-  then its end pose is validated on a spare copy, and only then do the copies swap.  A
-  refused or failed command leaves no trace.
+* **Edits declare their scope.**  A move is swept along its whole path. A layout
+  change checks only the destination and never authorises transport. Both validate
+  the endpoint on a spare copy before swapping it into the live scene.
 * **Every command names the revision it was based on.**  An accepted commit and a rule
   change advance the revision; a command that names an older one is answered ``STALE``
   and does nothing.
@@ -349,27 +349,57 @@ class Editor:
                     return self._result("BLOCKED", sweep=r)
             if not commit:
                 return self._result("CLEAR", sweep=r)
-            # 5. Apply the move to the spare copy and validate the end pose there.
-            # Detach before mutation. A failed replay, exception or bad
-            # endpoint cannot contaminate either the live scene or a retry.
-            trial, pending = self._spare, self._pending
-            self._spare, self._pending = None, None
-            if trial is None:
-                trial = s.fork()
-            elif pending is not None:
-                trial.move(*pending, self._opts, rigid_group=False)
-            stats = trial.move(ids, poses, self._opts, rigid_group=False)
-            # General move re-evaluates every affected pair, including
-            # mover/mover. It reports the new hits local to THIS command.
-            if stats["clashes"]:
-                remaining = _pairs(trial.clashes())
-                failed = [(a, b) for a, b in remaining if a in goals or b in goals]
-                unknown = any(remaining[pair] == _UNKNOWN for pair in failed)
-                return self._result("REVIEW" if unknown else "BLOCKED", reason="endpoint", pairs=failed)
-            # 6. Swap.  The old live scene becomes the spare, one command behind.
-            self._scene, self._spare, self._pending = trial, s, (ids, poses)
-            self._revision += 1
-            return self._result("ACCEPTED", resolved=len(initial["a"]), clashes=trial.num_clashes)
+            return self._commit_endpoint(goals, ids, poses, resolved=len(initial["a"]))
+
+    def commit_layout(self, expected: int, targets: Mapping[int, np.ndarray]) -> dict:
+        """Replace placements in a design. No sweep or transport approval.
+
+        A layout may start in penetration or cross an obstacle. Every affected
+        pair must be clear at the destination, including pairs between two
+        relocated assemblies. Unrelated violations remain in the plant report.
+        Recompute from the current revision even if the UI already ran a trial.
+        """
+        with self._lock:
+            if isinstance(expected, (bool, np.bool_)):
+                raise TypeError("expected an integer revision")
+            if index(expected) != self._revision:
+                return self._result("STALE", path_checked=False)
+            if any(isinstance(i, (bool, np.bool_)) for i in targets):
+                raise TypeError("expected integer root IDs")
+            goals = self._expand(targets)
+            if not self._support_ok(goals):
+                return self._result("BLOCKED", reason="support", path_checked=False)
+            ids = np.array(list(goals), dtype=np.uint32)
+            poses = np.stack(list(goals.values()))
+            # A disappearing Unknown is not evidence that a clash was resolved.
+            resolved = sum(status != _UNKNOWN and (a in goals or b in goals)
+                           for (a, b), status in _pairs(self._scene.clashes()).items())
+            result = self._commit_endpoint(goals, ids, poses, resolved=resolved)
+            result["path_checked"] = False
+            return result
+
+    def _commit_endpoint(self, goals, ids, poses, *, resolved: int) -> dict:
+        """Both commands hold the writer lock and have checked named supports."""
+        # Detach before mutation. A failed replay, exception or bad endpoint
+        # cannot contaminate either the live scene or a retry.
+        trial, pending = self._spare, self._pending
+        self._spare, self._pending = None, None
+        if trial is None:
+            trial = self._scene.fork()
+        elif pending is not None:
+            trial.move(*pending, self._opts, rigid_group=False)
+        stats = trial.move(ids, poses, self._opts, rigid_group=False)
+        # General move re-evaluates every affected pair, including mover/mover.
+        # Its hit count is local to this command, unlike the plant-wide list.
+        if stats["clashes"]:
+            remaining = _pairs(trial.clashes())
+            failed = [(a, b) for a, b in remaining if a in goals or b in goals]
+            unknown = any(remaining[pair] == _UNKNOWN for pair in failed)
+            return self._result("REVIEW" if unknown else "BLOCKED", reason="endpoint", pairs=failed)
+        # The old live scene becomes the spare, one command behind.
+        self._scene, self._spare, self._pending = trial, self._scene, (ids, poses)
+        self._revision += 1
+        return self._result("ACCEPTED", resolved=resolved, clashes=trial.num_clashes)
 
     def snapshot(self) -> Scene:
         """Independent copy of the committed poses and rules for read-only diagnostics."""

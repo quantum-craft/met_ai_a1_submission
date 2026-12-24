@@ -27,7 +27,10 @@ def test_guide_checks_definitions_and_anchors(tmp_path):
 
 def test_kit_zero_exit_does_not_override_failed_check(tmp_path):
     log = tmp_path / "run.log"
-    ok = "[app] MOVE CHECKS OK\n[app] WORKSPACE CHECKS OK\n[app] SELFTEST STEPS OK\n"
+    ok = "[app] MOVE CHECKS OK\n[app] WORKSPACE CHECKS OK\n[app] LAYOUT CHECKS OK\n[app] SELFTEST STEPS OK\n"
+    log.write_text(ok.replace("[app] LAYOUT CHECKS OK\n", ""))
+    with pytest.raises(ValueError):
+        check_gui.validate(tmp_path, 0)
     for bad in ("", "[app] SELFTEST STEPS OK\n", ok * 2, ok + "[app] SELFTEST FAILED", "Traceback (most recent call last):\n" + ok,
                 "VkResult: ERROR_OUT_OF_DEVICE_MEMORY\n" + ok, "Out of GPU memory\n" + ok, "Rendering failed.\n" + ok,
                 "NGX CreateFeature failed\n" + ok, "vkAllocateMemory failed\n" + ok,

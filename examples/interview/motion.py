@@ -1,6 +1,8 @@
 """One interactive gesture on a captured controller revision, with no Kit imports."""
 from __future__ import annotations
 
+from time import perf_counter
+
 import numpy as np
 
 from controller import xyz_mm
@@ -9,14 +11,17 @@ from fabclash.layout import LayoutTrial
 
 
 class Motion:
-    """Keep a path verdict and an incremental endpoint tied to one target ID.
+    """Bind the chosen mode and incremental endpoint to one target ID.
 
     Both rail and slider call preview while moving, then settle on release.
     Only an explicit commit can write; settling is idempotent and read-only.
     A new scenario, rule change or accepted command needs a fresh snapshot.
     """
 
-    def __init__(self, demo, snapshot):
+    def __init__(self, demo, snapshot, *, layout=False):
+        if not isinstance(layout, bool):
+            raise TypeError("layout must be a boolean")
+        self._layout = layout
         self.demo = demo
         self.snapshot = snapshot
         self._epoch = demo.epoch
@@ -41,6 +46,10 @@ class Motion:
         self._trial = None
 
     @property
+    def layout(self):
+        return self._layout
+
+    @property
     def target_id(self):
         return self._target_id
 
@@ -54,7 +63,7 @@ class Motion:
         return self.preview_xyz(self.demo.rail_xyz_mm(mm))
 
     def preview_xyz(self, xyz):
-        """Sweep from the committed pose and incrementally update the same endpoint."""
+        """Update one endpoint. Only Move asks the editor to certify the path."""
         # Revoke the previous permission even if this new update raises.
         self._invalidate()
         self._require_base()
@@ -63,16 +72,25 @@ class Motion:
         xyz = xyz_mm(xyz)
         if self._trial is None:
             self._trial = LayoutTrial(self.snapshot, editor=self.demo.scenario.editor, motion=True)
-        reply = self.demo.preview_xyz(xyz, revision=self.snapshot.revision)
+        if not self.layout:
+            reply = self.demo.preview_xyz(xyz, revision=self.snapshot.revision)
         roots = self.demo.roots_xyz(xyz)
+        started = perf_counter()
         frame = self._trial.update(roots)
-        if not self.demo.is_current(reply):
-            raise RuntimeError("stale path preview")
+        elapsed = (perf_counter() - started) * 1000
+        self._require_base()
         unresolved = self.snapshot._issues or any(r["status"] == "unknown" for r in frame["affected"])
         blocked = not frame["support_ok"] or bool(frame["affected"])
         endpoint = "REVIEW" if unresolved else "BLOCKED" if blocked else "CLEAR"
-        frame.update(xyz_mm=xyz, offset_mm=reply.offset_mm, path_checked=reply.reason != "support",
-                     path_status=reply.status, end_status=endpoint)
+        if self.layout:
+            reason = ("layout review" if unresolved else "support" if not frame["support_ok"]
+                      else "end violation" if blocked else "layout clear")
+            reply = self.demo._reply("layout preview", xyz, self.snapshot.revision, endpoint, reason, elapsed)
+        if not self.demo.is_current(reply):
+            raise RuntimeError("stale motion preview")
+        frame.update(xyz_mm=xyz, offset_mm=reply.offset_mm,
+                     path_checked=not self.layout and reply.reason != "support",
+                     path_status="NOT_CHECKED" if self.layout else reply.status, end_status=endpoint)
         # The UI can freely sort or replace its rows without changing permissions.
         self._target_id = frame["target_id"]
         self._reply = reply
@@ -93,7 +111,7 @@ class Motion:
         if self._settled is None:
             target, raw = self._trial.settle(target_id)
             affected = [r for r in raw if r["a"] in self._moved or r["b"] in self._moved]
-            rows = detail_rows(target, affected, scope="drag")
+            rows = detail_rows(target, affected, scope="layout" if self.layout else "drag")
             if not self.is_current(target_id):
                 raise RuntimeError("stale motion details")
             self._clear_endpoint = self._clear_endpoint and not affected and not rows
@@ -122,7 +140,8 @@ class Motion:
     def commit_xyz(self, xyz, target_id=None):
         """Consume permission once. Demo/Editor repeats all checks before writing."""
         if not self.can_commit_xyz(xyz, target_id):
-            raise RuntimeError("commit requires a current, settled, clear path and endpoint")
+            raise RuntimeError("commit requires a current, settled target cleared in this mode")
         preview = self._reply
         self.cancel()
-        return self.demo.commit_xyz(preview.xyz_mm, revision=preview.revision, epoch=preview.epoch)
+        submit = self.demo.commit_layout_xyz if self.layout else self.demo.commit_xyz
+        return submit(preview.xyz_mm, revision=preview.revision, epoch=preview.epoch)

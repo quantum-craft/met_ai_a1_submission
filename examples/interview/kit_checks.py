@@ -154,3 +154,76 @@ def workspace_checks(app, expect, shows, shot, frames, click):
     expect("no unverified move", (app.reply.status, app.commit_button.enabled), ("REVIEW", False))
     frames(10)
     print("[app] WORKSPACE CHECKS OK", flush=True)
+
+
+def layout_checks(app, expect, shows, shot, frames, click):
+    """A clear endpoint can authorize a layout edit but never a physical move."""
+    app.open("injected")
+    initial = {(r["a"], r["b"]) for r in app.demo.check_plant().rows}
+    expect("injected plant", (len(initial), (11496, 13692) in initial), (12, True))
+    click(app.tabs["Layout"])
+    expect("layout subject", (app.mode, app.demo.scenario.name, app.demo.members()),
+           ("Layout", "injected", (13692,)))
+    shows("endpoint only", app.scenario_label, "Path not checked")
+    shows("layout action", app.commit_button, "Commit layout")
+    app.go(1000.)
+    expect("layout still hits stairs", (app.frame["end_status"], app.commit_button.enabled),
+           ("BLOCKED", False))
+    app.commit()
+    expect("blocked layout kept revision", app.demo.revision, 0)
+
+    app.go(4000.)
+    expect("clear layout preview", (app.frame["end_status"], app.frame["path_checked"],
+                                    app.frame["path_status"], app.commit_button.enabled),
+           ("CLEAR", False, "NOT_CHECKED", True))
+    click(app.tabs["Move"])
+    expect("mode change revokes permission", (app.demo.members(), app.demo.revision,
+                                              app.frame, app.commit_button.enabled),
+           ((13692,), 0, None, False))
+    app.go(4000.)
+    expect("start violation prevents transport", (app.frame["end_status"], app.commit_button.enabled),
+           ("CLEAR", False))
+    app.commit()
+    expect("no transport from stairs", app.demo.revision, 0)
+
+    click(app.tabs["Layout"])
+    expect("return requires another preview", (app.frame, app.commit_button.enabled), (None, False))
+    app.fields[0].model.set_value("4000")
+    click(app.apply_button)
+    expect("field only previews", (app.demo.revision, app.frame["xyz_mm"], app.commit_button.enabled),
+           (0, (4000., 0., 0.), True))
+    shows("layout preview totals", app.end_label, "12 -> 11")
+    app.drag_view()
+    shot("39_layout")
+    click(app.commit_button)
+    expect("layout committed", (app.reply.status, app.demo.revision, app.commit_button.enabled),
+           ("ACCEPTED", 1, False))
+    shows("layout revision", app.revision_label, "revision 1")
+    np.testing.assert_allclose(np.asarray(app.view._ops["committed", 13692].Get()).T,
+                               app.demo.pose(13692), rtol=0., atol=1e-12)
+    click(app.tabs["Inspect"])
+    expect("recheck committed layout", (app.demo.revision, len(app.rows)), (1, 11))
+    expect("only the stair conflict was removed",
+           {(r["a"], r["b"]) for r in app.rows}, initial - {(11496, 13692)})
+    app.check_plant("equipment_structure")
+    expect("equipment now clear of building", len(app.rows), 0)
+    click(app.tabs["Measure"])
+    click(app.tabs["Inspect"])
+    expect("reloading the view preserves the design", (app.demo.revision, len(app.rows)), (1, 11))
+    np.testing.assert_allclose(np.asarray(app.view._ops["committed", 13692].Get()).T,
+                               app.demo.pose(13692), rtol=0., atol=1e-12)
+
+    # The same endpoint in the clean machine scene crosses an obstacle.
+    app.open("move")
+    app.go(1000.)
+    expect("transport veto", (app.reply.status, app.commit_button.enabled), ("BLOCKED", False))
+    click(app.tabs["Layout"])
+    app.go(1000.)
+    expect("endpoint permitted", (app.frame["path_checked"], app.commit_button.enabled), (False, True))
+    click(app.commit_button)
+    click(app.tabs["Move"])
+    expect("mode switch keeps committed layout", (app.demo.revision, app.frame,
+                                                 app.commit_button.enabled), (1, None, False))
+    np.testing.assert_allclose(app.demo.committed_xyz_mm(), (1000., 0., 0.), atol=1e-9, rtol=0.)
+    frames(5)
+    print("[app] LAYOUT CHECKS OK", flush=True)

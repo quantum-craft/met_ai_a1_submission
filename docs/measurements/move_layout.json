@@ -1,0 +1,834 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "hardware_threads": 32,
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+    "os": "Windows 11",
+    "python": "3.12.13",
+    "date": "2026-12-24"
+  },
+  "numpy": "2.5.5",
+  "cuda_build": true,
+  "scene": "move",
+  "members": [
+    18401,
+    18402,
+    18403,
+    18404,
+    18405,
+    18406,
+    18407,
+    18408,
+    18409,
+    18410,
+    18411,
+    18412,
+    18413,
+    18414,
+    18415,
+    18416
+  ],
+  "warmup_pairs": 4,
+  "intermediate_x_mm": 25,
+  "measured_pairs": 40,
+  "p50_p95_ms": {
+    "Move": {
+      "prepare": [
+        404.3729,
+        462.52546499999994
+      ],
+      "preview": [
+        0.46055,
+        0.8802999999999999
+      ],
+      "settle": [
+        14.8565,
+        17.2407
+      ],
+      "commit": [
+        1.51485,
+        2.1950099999999995
+      ]
+    },
+    "Layout": {
+      "prepare": [
+        404.4711,
+        441.67560499999996
+      ],
+      "preview": [
+        0.23905,
+        0.45301999999999976
+      ],
+      "settle": [
+        14.94585,
+        15.994894999999998
+      ],
+      "commit": [
+        1.3658,
+        1.8195649999999994
+      ]
+    }
+  },
+  "samples": [
+    {
+      "revision": 5,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 399779900,
+          "preview": 450200,
+          "settle": 14725900,
+          "commit": 1363400
+        },
+        "Layout": {
+          "prepare": 403752400,
+          "preview": 211300,
+          "settle": 14955900,
+          "commit": 1248800
+        }
+      }
+    },
+    {
+      "revision": 6,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 408051400,
+          "preview": 409000,
+          "settle": 14423100,
+          "commit": 1494100
+        },
+        "Layout": {
+          "prepare": 402853900,
+          "preview": 246000,
+          "settle": 14785500,
+          "commit": 1202400
+        }
+      }
+    },
+    {
+      "revision": 7,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 400142800,
+          "preview": 225900,
+          "settle": 14637800,
+          "commit": 1402600
+        },
+        "Move": {
+          "prepare": 401378000,
+          "preview": 763100,
+          "settle": 14918500,
+          "commit": 1334900
+        }
+      }
+    },
+    {
+      "revision": 8,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 399709500,
+          "preview": 395400,
+          "settle": 15088700,
+          "commit": 1328000
+        },
+        "Move": {
+          "prepare": 399027700,
+          "preview": 377300,
+          "settle": 14985300,
+          "commit": 1303600
+        }
+      }
+    },
+    {
+      "revision": 9,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 390425200,
+          "preview": 511400,
+          "settle": 15642900,
+          "commit": 1371800
+        },
+        "Layout": {
+          "prepare": 391900400,
+          "preview": 227000,
+          "settle": 14347900,
+          "commit": 1350600
+        }
+      }
+    },
+    {
+      "revision": 10,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 399121900,
+          "preview": 652300,
+          "settle": 14587100,
+          "commit": 1428800
+        },
+        "Layout": {
+          "prepare": 401576500,
+          "preview": 216100,
+          "settle": 14455300,
+          "commit": 1249000
+        }
+      }
+    },
+    {
+      "revision": 11,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 400764500,
+          "preview": 287600,
+          "settle": 14846500,
+          "commit": 1434100
+        },
+        "Move": {
+          "prepare": 402935600,
+          "preview": 418100,
+          "settle": 14363500,
+          "commit": 1655400
+        }
+      }
+    },
+    {
+      "revision": 12,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 400742400,
+          "preview": 225100,
+          "settle": 14607800,
+          "commit": 1229700
+        },
+        "Move": {
+          "prepare": 404393700,
+          "preview": 690000,
+          "settle": 14637600,
+          "commit": 1398100
+        }
+      }
+    },
+    {
+      "revision": 13,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 397126900,
+          "preview": 448800,
+          "settle": 14500200,
+          "commit": 1393700
+        },
+        "Layout": {
+          "prepare": 400518900,
+          "preview": 222100,
+          "settle": 14488200,
+          "commit": 1409600
+        }
+      }
+    },
+    {
+      "revision": 14,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 401355400,
+          "preview": 419900,
+          "settle": 14287700,
+          "commit": 1327100
+        },
+        "Layout": {
+          "prepare": 399546200,
+          "preview": 180500,
+          "settle": 15241700,
+          "commit": 1593800
+        }
+      }
+    },
+    {
+      "revision": 15,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 409167800,
+          "preview": 276800,
+          "settle": 14701100,
+          "commit": 1261400
+        },
+        "Move": {
+          "prepare": 405043400,
+          "preview": 451300,
+          "settle": 14620500,
+          "commit": 1410800
+        }
+      }
+    },
+    {
+      "revision": 16,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 408347900,
+          "preview": 258700,
+          "settle": 15580500,
+          "commit": 1427400
+        },
+        "Move": {
+          "prepare": 401429100,
+          "preview": 540100,
+          "settle": 14652700,
+          "commit": 1572700
+        }
+      }
+    },
+    {
+      "revision": 17,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 398693300,
+          "preview": 666500,
+          "settle": 14734800,
+          "commit": 1514200
+        },
+        "Layout": {
+          "prepare": 396779600,
+          "preview": 314500,
+          "settle": 14672600,
+          "commit": 1242800
+        }
+      }
+    },
+    {
+      "revision": 18,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 394324000,
+          "preview": 379600,
+          "settle": 14670700,
+          "commit": 1587800
+        },
+        "Layout": {
+          "prepare": 397358700,
+          "preview": 217300,
+          "settle": 14741800,
+          "commit": 1407100
+        }
+      }
+    },
+    {
+      "revision": 19,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 401704200,
+          "preview": 242000,
+          "settle": 14822800,
+          "commit": 1242500
+        },
+        "Move": {
+          "prepare": 403093800,
+          "preview": 664700,
+          "settle": 15005500,
+          "commit": 1253000
+        }
+      }
+    },
+    {
+      "revision": 20,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 395585900,
+          "preview": 222900,
+          "settle": 15252000,
+          "commit": 1219400
+        },
+        "Move": {
+          "prepare": 392878200,
+          "preview": 982100,
+          "settle": 14687900,
+          "commit": 1533900
+        }
+      }
+    },
+    {
+      "revision": 21,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 392491000,
+          "preview": 810200,
+          "settle": 15176200,
+          "commit": 1283000
+        },
+        "Layout": {
+          "prepare": 408857700,
+          "preview": 283200,
+          "settle": 14668700,
+          "commit": 1469600
+        }
+      }
+    },
+    {
+      "revision": 22,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 400719800,
+          "preview": 450600,
+          "settle": 14854400,
+          "commit": 1710400
+        },
+        "Layout": {
+          "prepare": 400850500,
+          "preview": 326400,
+          "settle": 14526700,
+          "commit": 1411400
+        }
+      }
+    },
+    {
+      "revision": 23,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 401034300,
+          "preview": 217600,
+          "settle": 14329200,
+          "commit": 1156600
+        },
+        "Move": {
+          "prepare": 406926300,
+          "preview": 461600,
+          "settle": 15056500,
+          "commit": 1349500
+        }
+      }
+    },
+    {
+      "revision": 24,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 402094600,
+          "preview": 242200,
+          "settle": 15010900,
+          "commit": 1341600
+        },
+        "Move": {
+          "prepare": 399435600,
+          "preview": 407700,
+          "settle": 14691900,
+          "commit": 1474500
+        }
+      }
+    },
+    {
+      "revision": 25,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 388947900,
+          "preview": 456700,
+          "settle": 14530400,
+          "commit": 1625300
+        },
+        "Layout": {
+          "prepare": 399006100,
+          "preview": 225800,
+          "settle": 14935800,
+          "commit": 1560200
+        }
+      }
+    },
+    {
+      "revision": 26,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 400814600,
+          "preview": 838800,
+          "settle": 14872100,
+          "commit": 1955400
+        },
+        "Layout": {
+          "prepare": 402691100,
+          "preview": 217000,
+          "settle": 14961300,
+          "commit": 1375100
+        }
+      }
+    },
+    {
+      "revision": 27,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 397951900,
+          "preview": 186200,
+          "settle": 14642200,
+          "commit": 1042600
+        },
+        "Move": {
+          "prepare": 406572500,
+          "preview": 345500,
+          "settle": 15118000,
+          "commit": 1607200
+        }
+      }
+    },
+    {
+      "revision": 28,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 409817500,
+          "preview": 246300,
+          "settle": 14428500,
+          "commit": 1331200
+        },
+        "Move": {
+          "prepare": 404352100,
+          "preview": 739500,
+          "settle": 18378300,
+          "commit": 2292100
+        }
+      }
+    },
+    {
+      "revision": 29,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 564493500,
+          "preview": 337500,
+          "settle": 16025100,
+          "commit": 1773500
+        },
+        "Layout": {
+          "prepare": 441136500,
+          "preview": 418200,
+          "settle": 15818900,
+          "commit": 1208300
+        }
+      }
+    },
+    {
+      "revision": 30,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 412902200,
+          "preview": 343200,
+          "settle": 15357600,
+          "commit": 1674100
+        },
+        "Layout": {
+          "prepare": 430351500,
+          "preview": 174900,
+          "settle": 15802500,
+          "commit": 1995700
+        }
+      }
+    },
+    {
+      "revision": 31,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 436983200,
+          "preview": 187400,
+          "settle": 15320700,
+          "commit": 1679600
+        },
+        "Move": {
+          "prepare": 412215500,
+          "preview": 375300,
+          "settle": 14728400,
+          "commit": 1772400
+        }
+      }
+    },
+    {
+      "revision": 32,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 408050500,
+          "preview": 207700,
+          "settle": 15445700,
+          "commit": 1642900
+        },
+        "Move": {
+          "prepare": 416667700,
+          "preview": 879100,
+          "settle": 16333500,
+          "commit": 1830100
+        }
+      }
+    },
+    {
+      "revision": 33,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 410233000,
+          "preview": 663300,
+          "settle": 15543000,
+          "commit": 1453300
+        },
+        "Layout": {
+          "prepare": 405189800,
+          "preview": 181500,
+          "settle": 15171000,
+          "commit": 1390700
+        }
+      }
+    },
+    {
+      "revision": 34,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 475501800,
+          "preview": 903100,
+          "settle": 17301500,
+          "commit": 2189900
+        },
+        "Layout": {
+          "prepare": 474264200,
+          "preview": 416300,
+          "settle": 15313300,
+          "commit": 1303000
+        }
+      }
+    },
+    {
+      "revision": 35,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 425669800,
+          "preview": 328800,
+          "settle": 15358800,
+          "commit": 1276300
+        },
+        "Move": {
+          "prepare": 415349200,
+          "preview": 726600,
+          "settle": 14216500,
+          "commit": 1422100
+        }
+      }
+    },
+    {
+      "revision": 36,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 406983400,
+          "preview": 623400,
+          "settle": 17355000,
+          "commit": 1946200
+        },
+        "Move": {
+          "prepare": 407304500,
+          "preview": 459500,
+          "settle": 14858600,
+          "commit": 1678200
+        }
+      }
+    },
+    {
+      "revision": 37,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 418354900,
+          "preview": 609400,
+          "settle": 14472400,
+          "commit": 1483000
+        },
+        "Layout": {
+          "prepare": 405335400,
+          "preview": 395700,
+          "settle": 14267500,
+          "commit": 1356500
+        }
+      }
+    },
+    {
+      "revision": 38,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 409578300,
+          "preview": 740300,
+          "settle": 15463700,
+          "commit": 1358200
+        },
+        "Layout": {
+          "prepare": 451918600,
+          "preview": 449200,
+          "settle": 16405200,
+          "commit": 1812900
+        }
+      }
+    },
+    {
+      "revision": 39,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 429299300,
+          "preview": 525600,
+          "settle": 15170800,
+          "commit": 1559300
+        },
+        "Move": {
+          "prepare": 420345600,
+          "preview": 449400,
+          "settle": 14843800,
+          "commit": 1452000
+        }
+      }
+    },
+    {
+      "revision": 40,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 424575100,
+          "preview": 415600,
+          "settle": 15624000,
+          "commit": 1803700
+        },
+        "Move": {
+          "prepare": 424565900,
+          "preview": 876700,
+          "settle": 17237500,
+          "commit": 2448200
+        }
+      }
+    },
+    {
+      "revision": 41,
+      "x_mm": 50.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 461842500,
+          "preview": 331900,
+          "settle": 14985500,
+          "commit": 2101600
+        },
+        "Layout": {
+          "prepare": 407968400,
+          "preview": 207200,
+          "settle": 14728300,
+          "commit": 1254200
+        }
+      }
+    },
+    {
+      "revision": 42,
+      "x_mm": 0.0,
+      "first": "Move",
+      "times_ns": {
+        "Move": {
+          "prepare": 414668900,
+          "preview": 451600,
+          "settle": 14907200,
+          "commit": 1836200
+        },
+        "Layout": {
+          "prepare": 414310000,
+          "preview": 403500,
+          "settle": 15973300,
+          "commit": 1324300
+        }
+      }
+    },
+    {
+      "revision": 43,
+      "x_mm": 50.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 428200900,
+          "preview": 236100,
+          "settle": 15941000,
+          "commit": 1793900
+        },
+        "Move": {
+          "prepare": 436293000,
+          "preview": 339200,
+          "settle": 14561300,
+          "commit": 1515500
+        }
+      }
+    },
+    {
+      "revision": 44,
+      "x_mm": 0.0,
+      "first": "Layout",
+      "times_ns": {
+        "Layout": {
+          "prepare": 405245600,
+          "preview": 232800,
+          "settle": 14841300,
+          "commit": 1426500
+        },
+        "Move": {
+          "prepare": 404245000,
+          "preview": 558300,
+          "settle": 16008600,
+          "commit": 1848100
+        }
+      }
+    }
+  ]
+}

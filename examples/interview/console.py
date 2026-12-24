@@ -186,9 +186,10 @@ def _print_detail(r):
 
 
 def report(name, as_json):
-    if name in ("drag", "layout"):
+    if name in ("drag", "layout", "layout_commit"):
         import proposals
-        data = proposals.drag_report() if name == "drag" else proposals.layout_report()
+        data = {"drag": proposals.drag_report, "layout": proposals.layout_report,
+                "layout_commit": proposals.layout_commit_report}[name]()
         if not as_json:
             proposals.print_report(data)
             return
@@ -224,7 +225,7 @@ def report(name, as_json):
 
 SCENES = {"plant": plant, "move": move, "rule": rule, "instrument": instrument, "review": review, "gpu": gpu}
 REPORTS = ("precision", "columns", "structure", "details", "clean_details",
-           "audit", "audit_all", "drag", "layout")
+           "audit", "audit_all", "drag", "layout", "layout_commit")
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(SCENES)

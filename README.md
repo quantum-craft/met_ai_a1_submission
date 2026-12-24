@@ -34,13 +34,15 @@ if ($LASTEXITCODE -ne 0) { throw 'minimal example failed' }
 - **只用 CPU**　可將上方建置行改為 `.\build.bat -DFABCLASH_CUDA=OFF`。不需 Isaac Sim。若要恢復 CUDA，請明確加上 `-DFABCLASH_CUDA=ON` 更新 CMake 快取。
 - **實體計量**　[requirements.txt](requirements.txt) 安裝 `manifold3d==4.0.0`（Apache-2.0），採用 CPU 的 Mesh64 布林運算。單純距離查詢不載入這個模組。無法載入時，需布林的位置和體積會保留原因與複核狀態。
 - **選配 CUDA**　預設會探測 CUDA 編譯器。啟用時需要相容的驅動、GPU、Toolkit 與 MSVC，預設為本機 GPU 編譯。GPU 只協助篩選，主要幾何運算在 CPU。
-- **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節進入 Inspect、Move、Measure。若要直接操作三維平移，把 `clean` 改為 `move`，按 `XYZ handles`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
+- **選配 GUI**　使用與擴充模組相容的 Isaac Sim。建置後執行 `C:\isaacsim\python.bat examples\interview\app.py --scenario clean`。依[展示操作手冊](docs/展示操作手冊.md)第 4 節進入 Inspect、Move、Layout、Measure。若要直接操作三維平移，把 `clean` 改為 `move`，按 `XYZ handles`，跟著手冊 §4.7 操作。欄位按 Enter 只預覽，放開滑鼠不會提交。文字驗證不依賴視窗。
+
+**試一次設計換位**　在 `Inspect` 按 `11 design errors`，再切到 `Layout`。選 `1000` 時機台 #13692 還撞到樓梯。改選 `4000`，確認 `12 -> 11` 後按 `Commit layout`，回 `Inspect` 重查。Layout 只改當前場景的設計位置，不驗證搬運路徑。Move 仍檢查整段。詳見[手冊 §4.8](docs/展示操作手冊.md)。
 
 ## 驗證三個情境
 
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
-& $py examples\interview\console.py drag layout precision columns plant details structure audit
+& $py examples\interview\console.py drag layout layout_commit precision columns plant details structure audit
 if ($LASTEXITCODE -ne 0) { throw 'scenes failed' }
 & $py -m pytest tests -q -ra
 if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
@@ -48,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
 if ($LASTEXITCODE -ne 0) { throw 'references failed' }
 ```
 
-1. **拖曳與換位**　`drag` 的 1,000 mm 目標沒有違規，路徑仍受阻。`layout` 分別試算機台及推車，再同時移動兩件。雙物件方案由 12 筆降至 9 筆，原版維持 12 筆。方案只比較終點。
+1. **拖曳與換位**　`drag` 的 1,000 mm 目標沒有違規，路徑仍受阻。`layout` 分別試算機台及推車，再同時移動兩件。雙物件方案由 12 筆降至 9 筆，原版維持 12 筆。另以 `layout_commit` 將機台沿 +X 平移 4,000 mm 並提交，驗證全廠 12 → 11 及設備對建築 1 → 0。
 2. **精密間隙**　`precision` 量測設備對支柱，依序短缺 1 µm、達標及多出 1 µm。`columns` 查詢 3 m 內全部支柱，共 334 對，其中 134 對跨樓。見[手冊第 2 節](docs/展示操作手冊.md)。
 3. **固定場景**　先用 `plant` 查所有適用配對。原設計 25,483 件，23,794 對候選、0 筆政策違規。注錯後用 `details` 查看全部 12 筆明細。4 筆涉及建築，其中 3 筆為管線。`structure` 限六類設備對建築，剩下樓梯與機台 1 對，三個交區合計 880.659 L。`audit` 另做該範圍的正體積稽核。全類別稽核用 `audit_all`，仍有 1,947 對未決，詳見[實作報告第 4 節](實作報告.md)。
 
@@ -66,6 +68,6 @@ if ($LASTEXITCODE -ne 0) { throw 'verification failed' }
 
 ## 文件
 
-[效能驗收與重跑方式](docs/效能驗收.md)包含三種情境、1～1,000 件換位、密集干涉、CPU 與 CUDA 輔助比較及原始樣本。[對照實驗](docs/對照實驗.md)可重跑 334 對設備與支柱的 FCL 對照、曲面壓力案例、1,702 至 75,031 件的全廠掃描、建築分件比較，以及機台已穿入時的提交限制。
+[效能驗收與重跑方式](docs/效能驗收.md)包含三種情境、1～1,000 件換位、密集干涉、CPU 與 CUDA 輔助比較及原始樣本。[對照實驗](docs/對照實驗.md)可重跑 334 對設備與支柱的 FCL 對照、曲面壓力案例、1,702 至 75,031 件的全廠掃描、建築分件比較，以及機台已穿入時的搬運限制。
 
 [程式導讀](docs/程式導讀.md)說明查詢流向和測試位置。[決策紀錄](docs/決策紀錄.md)說明選擇及何時改選。[開發日誌](docs/開發日誌.md)記錄Codex開發程式匯入、LLM 協作範圍與本次驗證。

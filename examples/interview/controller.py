@@ -11,8 +11,8 @@ the demo honest live here, where they can be tested without a window:
 * An offset is always measured from the scenario's home pose, never from wherever
   the subject happens to be.  The same number therefore means the same target no
   matter what was committed before.
-* Every change of placement goes through ``fabclash.Editor``: sweep the path, check
-  the end pose, then swap revisions.  This module adds no geometry of its own.
+* Every change goes through ``fabclash.Editor``. Move requires path clearance.
+  Layout checks a design endpoint only; it cannot certify a physical move.
 * Each scenario is a plant of its own, built from scratch by ``open``.  Object ids
   repeat across scenarios, so every ``Reply`` carries the scenario name and an epoch
   that changes on every ``open``.
@@ -94,7 +94,7 @@ class Reply:
 
     scenario: str
     epoch: int
-    command: str  # "preview", "commit" or "rule"
+    command: str  # preview, commit, layout preview, layout commit or rule
     offset_mm: float | None  # rail coordinate only for targets on that axis
     based_on: int  # the revision the command was checked against
     revision: int  # the editor's revision after the command
@@ -147,7 +147,10 @@ REASONS = {
     "committed": "path and end pose passed; the revision advanced",
     "near limit": "the path comes down to the required distance here; before this point it is proven clear",
     "path violation": "the path enters a violation",
-    "start violation": "the current placement violates a rule; reset the scenario to start over",
+    "start violation": "the current placement violates a rule; use Layout to revise the design",
+    "layout clear": "no affected violations at the target; path not checked",
+    "layout committed": "design updated; path not checked",
+    "layout review": "endpoint unresolved; path not checked",
     "no subject": "no moving subject; use Check the whole plant",
     "end violation": "the end pose violates a rule",
     "support": "the target penetrates a named support plane",
@@ -272,6 +275,21 @@ class Demo:
 
     def reset(self) -> Scenario:
         return self.open(self.scenario.name)
+
+    def select_stair_machine(self):
+        """Enable translation of the misplaced machine in the current injected plant."""
+        sc = self.scenario
+        if sc.name != "injected" or sc.subject:
+            raise ValueError("select the stair machine once, on the unedited injected plant")
+        # Only this independent root was displaced by the injection. Its lines
+        # and access area stayed at the design site. Preserve the injected yaw.
+        machine = 13692
+        if sc.editor.owner(machine) != machine:
+            raise RuntimeError("expected an independent machine root")
+        sc.home[machine] = sc.editor.transform(machine).copy()
+        sc.subject = [machine]
+        # Replaying a command issued before selection must not act on this root.
+        self._epoch += 1
 
     @property
     def epoch(self) -> int:
@@ -471,13 +489,20 @@ class Demo:
         return self.commit_xyz(self.rail_xyz_mm(offset_mm), revision, epoch=epoch)
 
     def commit_xyz(self, xyz, revision: int | None = None, *, epoch: int | None = None) -> Reply:
+        return self._submit("commit", xyz, revision, epoch)
+
+    def commit_layout_xyz(self, xyz, revision: int | None = None, *, epoch: int | None = None) -> Reply:
+        """Write a placement only. No transport path or stopping point is implied."""
+        return self._submit("layout commit", xyz, revision, epoch)
+
+    def _submit(self, command, xyz, revision, epoch):
         xyz = xyz_mm(xyz)
         if (revision is not None or epoch is not None) and (
             epoch != self.epoch or revision is None
         ):
             based_on = self.revision if revision is None else revision
-            return self._reply("commit", xyz, based_on, "STALE", "stale", 0.0)
-        return self._edit("commit", xyz, revision)
+            return self._reply(command, xyz, based_on, "STALE", "stale", 0.0)
+        return self._edit(command, xyz, revision)
 
     def set_rule(
         self,
@@ -512,12 +537,14 @@ class Demo:
         if not sc.subject:
             return self._reply(command, xyz, based_on, "BLOCKED", "no subject", 0.0)
         roots = self.roots_xyz(xyz)
-        start = self.committed_xyz_mm()
-        path_mm = math.dist(xyz, start)
+        layout = command == "layout commit"
+        if not layout:
+            start = self.committed_xyz_mm()
+            path_mm = math.dist(xyz, start)
+        action = {"preview": sc.editor.preview, "commit": sc.editor.commit,
+                  "layout commit": sc.editor.commit_layout}[command]
         t0 = time.perf_counter()
-        r = (sc.editor.commit if command == "commit" else sc.editor.preview)(
-            based_on, roots
-        )
+        r = action(based_on, roots)
         ms = (time.perf_counter() - t0) * MM
         status = r["status"]
         sweep = r.get("sweep")
@@ -528,9 +555,14 @@ class Demo:
         if status == "ACCEPTED":
             # Read the actual committed transforms, including all children.
             self._sync_reference(goal=self.poses())
+            if layout:
+                return self._reply(command, xyz, based_on, status, "layout committed", ms,
+                                   violations=int(r["clashes"]))
             return self._reply(command, xyz, based_on, status, "committed", ms,
                                proven=path_mm, stop=xyz, violations=int(r["clashes"]))
         if status == "REVIEW":
+            if layout:
+                return self._reply(command, xyz, based_on, status, "layout review", ms)
             # A sampled path can have t_safe == 1 without any continuous proof.
             return self._reply(command, xyz, based_on, status, "no proof", ms)
         # BLOCKED: by an event on the path, by the start pose, or by the end pose.

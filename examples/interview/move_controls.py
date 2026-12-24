@@ -46,7 +46,7 @@ class MoveControls:
             self.field = None
 
     def edited(self, _):
-        if self._writing or self.app.mode != "Move":
+        if self._writing or not self.app.placing:
             return
         self.dirty = True
         self.app.commit_button.enabled = False
@@ -94,7 +94,7 @@ class MoveControls:
         self.fields_from_target()
 
     def apply(self):
-        if self.app.mode != "Move" or self.busy:
+        if not self.app.placing or self.busy:
             return
         try:
             self.coords.parse([f.model.as_string for f in self.app.fields], self.world)
@@ -144,7 +144,7 @@ class MoveControls:
 
     def sync(self):
         a = self.app
-        if a.mode != "Move":
+        if not a.placing:
             return
         self.fields_from_target()
         mm = self.rail_value()
@@ -166,7 +166,7 @@ class MoveControls:
 
     def paint(self):
         a = self.app
-        active = a.mode == "Move" and not a._detail and bool(a.demo.scenario.subject)
+        active = a.placing and not a._detail and bool(a.demo.scenario.subject)
         a.overlay.rail_visible(active and not self.handles and not self.dirty)
         if not active:
             self.gizmo.clear()
@@ -179,7 +179,7 @@ class MoveControls:
 
     def select(self):
         a = self.app
-        if a.mode != "Move" or self.busy:
+        if not a.placing or self.busy:
             return
         a._leave_detail(restore=True)
         self.handles = True
@@ -202,14 +202,14 @@ class MoveControls:
         a = self.app
         if a.selected_row is not None:
             a.focus()
-        elif a.mode == "Move":
+        elif a.placing:
             center, _, _, length = self.geometry()
             a.view.cut_above(a.primary_box[1][2] + 1. + self.coords.mm[2] / 1000)
             a._camera(center + np.array([1.2, -1.8, 1.35]) * length, center)
 
     def begin(self, axis):
         if (self.dirty or self.keys.held or self.app._editing or self.app.overlay.dragging
-                or not self.handles or self.app.mode != "Move" or self.app._detail
+                or not self.handles or not self.app.placing or self.app._detail
                 or (self.coords.lock and self.coords.lock != axis)):
             return False
         self.axis = axis
@@ -296,7 +296,7 @@ class Keyboard:
         # Kit consumes the press in text fields. Only the release may reach
         # the general input stream. Wait for the native field to finish before
         # reading the model or restoring the previous three values.
-        if self.c.app.mode != "Move" or not down or self.c.field is None or not self.focused():
+        if not self.c.app.placing or not down or self.c.field is None or not self.focused():
             return
         if not modifiers & ui.AbstractField.FLAG_WANT_CAPTURE_KEYBOARD or modifiers & (2 | 4 | 8):
             return
@@ -368,9 +368,9 @@ class Keyboard:
             return True
         if mods & (2 | 4 | 8):  # Leave Ctrl, Alt and Super shortcuts to Kit.
             return True
-        if a.mode != "Move" and c.field is not None:
+        if not a.placing and c.field is not None:
             return True
-        if a.mode == "Move" and (c.field is not None or c.dirty):
+        if a.placing and (c.field is not None or c.dirty):
             if key in self.ENTER:
                 if first and not self._enter_down:
                     self._enter_down = True
@@ -381,11 +381,11 @@ class Keyboard:
                     c.discard()
                 return False
             return True
-        if key == "F" and (a.selected_row or a.mode == "Move") and not c.busy:
+        if key == "F" and (a.selected_row or a.placing) and not c.busy:
             if first:
                 c.focus()
             return False
-        if a.mode != "Move":
+        if not a.placing:
             return True
         if key == "ESCAPE":
             if first:

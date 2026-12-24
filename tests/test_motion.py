@@ -29,6 +29,83 @@ def start(demo, name="move"):
     return Motion(demo, capture(demo))
 
 
+def test_stair_selection_revokes_prior_commands_and_layout_releases_one_pair(demo, monkeypatch):
+    from inspection import Inspector
+
+    sc = demo.open("injected")
+    previous = demo.commit_layout_xyz((4000, 0, 0))
+    assert previous.reason == "no subject"
+    demo.select_stair_machine()
+    assert not demo.is_current(previous)
+    assert demo.commit_layout_xyz(previous.xyz_mm, previous.revision, epoch=previous.epoch).status == "STALE"
+    original = Inspector(demo)
+    before = {(r["a"], r["b"]) for r in demo.check_plant().rows}
+    assert len(before) == 12 and demo.members() == (13692,)
+    assert demo.commit(4000).reason == "start violation"
+    assert demo.revision == 0
+    edit = Motion(demo, original.snapshot, layout=True)
+
+    def no_sweep(*args, **kwargs):
+        pytest.fail("Layout must not run the Move transaction")
+
+    monkeypatch.setattr(sc.editor, "preview", no_sweep)
+    monkeypatch.setattr(sc.editor, "commit", no_sweep)
+    reply, blocked = edit.preview(1000)
+    assert reply.status == "BLOCKED" and not blocked["path_checked"]
+    blocked["affected"].clear()
+    blocked["end_status"] = "CLEAR"
+    assert edit.settle()[1] and not edit.can_commit(1000)
+    assert demo.commit_layout_xyz((1000, 0, 0)).status == "BLOCKED"
+    assert demo.revision == 0
+    reply, clear = edit.preview(4000)
+    assert clear["path_status"] == "NOT_CHECKED" and not clear["path_checked"]
+    assert reply.proven_mm is reply.stop_xyz_mm is None
+    assert not edit.can_commit(4000)
+    assert not edit.settle()[1]
+    assert not edit.can_commit(4000, blocked["target_id"])
+    assert not edit.can_commit(4000.001)
+    committed = edit.commit(4000, clear["target_id"])
+    assert committed.status == "ACCEPTED" and committed.violations == 11
+    assert committed.proven_mm is committed.stop_xyz_mm is None
+    assert not edit.can_commit(4000)
+    assert demo.revision == 1
+    np.testing.assert_allclose(demo.committed_xyz_mm(), (4000, 0, 0), rtol=0, atol=1e-10)
+    assert {(r["a"], r["b"]) for r in demo.check_plant().rows} == before - {(11496, 13692)}
+    with pytest.raises(RuntimeError, match="stale"):
+        original.scan()
+    assert not Inspector(demo).scan("equipment_structure")["rows"]
+
+
+def test_layout_permission_is_not_transferable_to_move(demo):
+    move = start(demo)
+    layout = Motion(demo, move.snapshot, layout=True)
+    for gesture in (move, layout):
+        gesture.preview(1000)
+        assert not gesture.settle()[1]
+    assert not move.can_commit(1000) and layout.can_commit(1000)
+    layout.cancel()
+    assert not layout.can_commit(1000)
+    with pytest.raises(RuntimeError):
+        layout.commit(1000)
+    layout.preview(1000)
+    layout.settle()
+    demo.set_rule(fab.STRUCT, fab.PIPE, 40.)
+    assert not layout.can_commit(1000) and not move.can_commit(1000)
+    with pytest.raises(RuntimeError):
+        layout.commit(1000)
+    assert demo.committed_offset_mm() == 0
+
+
+def test_layout_uses_contact_policy_and_never_calls_it_a_clear_path(demo):
+    demo.open("review")
+    edit = Motion(demo, capture(demo), layout=True)
+    for mm, allowed in ((.4, True), (.6, False)):
+        reply, frame = edit.preview(mm)
+        edit.settle()
+        assert not frame["path_checked"] and reply.proven_mm is None
+        assert edit.can_commit(mm) == allowed
+
+
 def test_live_updates_reuse_scratch_and_only_latest_target_can_settle(demo, monkeypatch):
     motion = start(demo)
     with monkeypatch.context() as m:
